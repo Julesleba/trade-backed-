@@ -19,24 +19,26 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS & CONSTANTS - V6
+// 1. STRATEGY DEFAULTS & CONSTANTS - V7
 // ==========================================
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT',
   TRADE_AMOUNT_USDT: 5.5,
   MIN_TRADE_USDT: 5.10,
   TAKE_PROFIT_PERCENT: 0.022, // +2.2% - Hard TP, unchanged
-  STOP_LOSS_PERCENT: 0.008, // -0.8% - CHANGED from -1.0% - smaller loss
-  TRAIL_START_PERCENT: 0.01, // +1.0% - CHANGED from +1.2% - trail starts earlier
-  TRAIL_PULLBACK_PERCENT: 0.004, // -0.4% - CHANGED from -0.5% - keeps more on big runs
+  STOP_LOSS_PERCENT: 0.008, // -0.8%
+  TRAIL_START_PERCENT: 0.01, // +1.0%
+  TRAIL_PULLBACK_PERCENT: 0.004, // -0.4% - STAYS at -0.4%
   REQUIRE_BOUNCE_TICK: true,
-  PRICE_WINDOW_SIZE: 20, // 10m ONLY - 20 x 30s = 10m - NO MORE 30m
-  PRICE_WINDOW_10M: 20, // 20 x 30s = 10m - FIXED MODE
+  // V7: CHEAP REBUY - only buy $0.05 to $0.20 cheaper than last sell
+  REBUY_MIN_DISCOUNT: 0.05, // must be at least $0.05 cheaper
+  REBUY_MAX_DISCOUNT: 0.20, // must be at most $0.20 cheaper
+  PRICE_WINDOW_SIZE: 20, // kept for history only, NOT used for trend anymore
   FEE_RATE_PER_SIDE: 0.001, // 0.10% per side
   MAX_CONSECUTIVE_LOSSES: 4,
   DAILY_LOSS_PERCENT_OF_AMOUNT: 0.08, // 8% of $5.50 = $0.44
   MAX_DAILY_LOSS_USDT: 0.44,
-  COOLDOWN_MINUTES: 15, // CHANGED from 5 to 15 - after EVERY sell, win or loss
+  COOLDOWN_MINUTES: 15, // after EVERY sell, win or loss
   POLL_INTERVAL_MS: 30 * 1000,
   TIMEZONE: 'Africa/Lagos',
 };
@@ -123,6 +125,7 @@ let state = {
   requireBounceTick: DEFAULTS.REQUIRE_BOUNCE_TICK,
   currentDate: '',
   referencePrice: null,
+  lastSellPrice: null, // V7: price of last sell - used for cheap rebuy check
   buyTargetPrice: null,
   inPosition: false,
   entryPrice: null,
@@ -130,8 +133,8 @@ let state = {
   trailingActive: false,
   takeProfitPrice: null,
   stopLossPrice: null,
-  trailStartPrice: null, // NEW V6: exact $ where trailing starts for THIS trade
-  trailingStopPrice: null, // NEW V6: live trail stop $ for THIS trade
+  trailStartPrice: null,
+  trailingStopPrice: null,
   purchasedQty: 0,
   tradesToday: 0,
   consecutiveLosses: 0,
@@ -142,8 +145,7 @@ let state = {
   lastPrice: null,
   priceHistory: [],
   logs: [],
-  // V6: 10m ONLY - no adaptive switching
-  adaptiveMode: 'FAST_10M',
+  adaptiveMode: 'NO_TREND', // V7: 10m trend removed
   lastTradeOutcome: null, // 'WIN' | 'LOSS' | null
 };
 
@@ -194,9 +196,10 @@ async function initDatabase() {
       priceHistory: Array.isArray(res.rows[0].data.priceHistory)
         ? res.rows[0].data.priceHistory.slice(-DEFAULTS.PRICE_WINDOW_SIZE)
         : [],
-      adaptiveMode: 'FAST_10M', // V6: always 10m
+      adaptiveMode: 'NO_TREND',
       lastTradeOutcome: res.rows[0].data.lastTradeOutcome || null,
-      // Recompute trailing prices on restart if in position, so dashboard never shows null
+      // V7: restore last sell price. Fall back to referencePrice for old V6 state.
+      lastSellPrice: res.rows[0].data.lastSellPrice ?? res.rows[0].data.referencePrice ?? null,
       trailStartPrice: res.rows[0].data.entryPrice ? Number((res.rows[0].data.entryPrice * (1 + DEFAULTS.TRAIL_START_PERCENT)).toFixed(4)) : (res.rows[0].data.trailStartPrice || null),
       trailingStopPrice: res.rows[0].data.trailingStopPrice || null,
     };
@@ -324,12 +327,38 @@ function getRollingAverage(prices) {
   return Number((sum / prices.length).toFixed(4));
 }
 
-// V6: FIXED 10m ONLY - no adaptive switching
+// V7: No trend - cheap rebuy only
 function getAdaptiveLabel() {
-  return '10m FAST';
+  return 'CHEAP REBUY - NO TREND';
 }
 
-// NEW V6: Compute trailing amounts for THIS trade - so dashboard can show $ on every trade
+// V7: Check if price is $0.05 to $0.20 cheaper than last sell
+// Returns { allowed, discount, reason }
+function checkCheapRebuy(livePrice) {
+  if (state.lastSellPrice === null || state.lastSellPrice === undefined) {
+    return { allowed: true, discount: null, reason: 'First trade - no last sell price yet, allowing buy' };
+  }
+  const lastSell = Number(state.lastSellPrice);
+  const discount = Number((lastSell - livePrice).toFixed(4)); // positive = cheaper
+  const minBuy = Number((lastSell - DEFAULTS.REBUY_MAX_DISCOUNT).toFixed(4));
+  const maxBuy = Number((lastSell - DEFAULTS.REBUY_MIN_DISCOUNT).toFixed(4));
+  if (discount < DEFAULTS.REBUY_MIN_DISCOUNT) {
+    return {
+      allowed: false,
+      discount,
+      reason: `CHEAP REBUY BLOCKED: Price $${livePrice.toFixed(4)} is only $${discount.toFixed(4)} cheaper than last sell $${lastSell.toFixed(4)} (need $0.05-$0.20 cheaper). Buy window: $${minBuy} to $${maxBuy} - Too expensive / not cheap enough, waiting`,
+    };
+  }
+  if (discount > DEFAULTS.REBUY_MAX_DISCOUNT) {
+    return {
+      allowed: false,
+      discount,
+      reason: `CHEAP REBUY BLOCKED: Price $${livePrice.toFixed(4)} is $${discount.toFixed(4)} cheaper than last sell $${lastSell.toFixed(4)} (need $0.05-$0.20 cheaper). Buy window: $${minBuy} to $${maxBuy} - Too cheap, waiting for price to come back up`,
+    };
+  }
+  return { allowed: true, discount, reason: `CHEAP REBUY OK: Price $${livePrice.toFixed(4)} is $${discount.toFixed(4)} cheaper than last sell $${lastSell.toFixed(4)} - inside $0.05-$0.20 window` };
+}
+
 function getTrailingInfo() {
   if (!state.inPosition || !state.entryPrice || !state.purchasedQty) {
     return {
@@ -351,7 +380,6 @@ function getTrailingInfo() {
   const peak = Number(state.highestPriceSinceEntry || entry);
   const trailStart = Number((entry * (1 + DEFAULTS.TRAIL_START_PERCENT)).toFixed(4));
   const trailStop = state.trailingActive ? Number((peak * (1 - DEFAULTS.TRAIL_PULLBACK_PERCENT)).toFixed(4)) : null;
-  // Net = gross - fees (buy + sell at that price)
   const calcNet = (exitPrice) => {
     const gross = (exitPrice - entry) * qty;
     const fees = (entry * qty + exitPrice * qty) * DEFAULTS.FEE_RATE_PER_SIDE;
@@ -396,37 +424,22 @@ async function resetDailyStats(newDateStr) {
   state.dailyPnlUsdt = 0;
   state.cooldownUntil = null;
   state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt);
-  state.adaptiveMode = 'FAST_10M';
+  state.adaptiveMode = 'NO_TREND';
   state.lastTradeOutcome = null;
-  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Trend: 10m FAST | Cooldown: 15m | SL -0.8% | Trail +1.0% / -0.4%`);
+  // V7: DO NOT clear lastSellPrice on new day - we still need it for the first buy of the new day
+  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Strategy: CHEAP REBUY $0.05-$0.20 cheaper, NO 10m trend | Cooldown: 15m | SL -0.8% | Trail +1.0% / -0.4% | Last sell kept at $${state.lastSellPrice ? Number(state.lastSellPrice).toFixed(4) : 'none'}`);
   await saveStateToDb();
 }
 
 async function setReferencePrice(price) {
   state.referencePrice = price;
   state.buyTargetPrice = null;
-  addLog(`Reference price set to $${price.toFixed(4)} | No Dip - Buy on Trend + Bounce`);
+  addLog(`Reference price set to $${price.toFixed(4)} | V7 - Cheap Rebuy + Bounce, NO trend`);
   await saveStateToDb();
 }
 
 async function updateTrailingReference(livePrice) {
   return;
-}
-
-// V6: 10m ONLY
-async function isUptrend(livePrice) {
-  try {
-    const windowSize = DEFAULTS.PRICE_WINDOW_10M; // always 20
-    const history = (state.priceHistory || []).slice(0, -1).slice(-windowSize);
-    if (history.length < 5) return true;
-    const avg = history.reduce((a, b) => a + b, 0) / history.length;
-    const up = livePrice > avg;
-    if (!up) addLog(`TREND FILTER BLOCKED BUY [10m FAST]: Price $${livePrice.toFixed(4)} is BELOW 10m avg $${avg.toFixed(4)} (downtrend) - Waiting`);
-    return up;
-  } catch (err) {
-    addLog(`Trend check failed (${err.message}) - allowing buy to keep old behaviour`);
-    return true;
-  }
 }
 
 // ==========================================
@@ -488,7 +501,6 @@ function calcLiveProfit() {
   const distanceToSlPercent = sl ? Number((((now - sl) / entry) * 100).toFixed(3)) : null;
   let panicLevel = 'GREEN';
   let panicText = 'HOLD - In profit, fees covered';
-  // V6: SL is -0.8%, so RED = less than 0.30% away from SL (price below -0.50% from entry)
   if (net < 0 && distanceToSlPercent !== null && distanceToSlPercent < 0.30) {
     panicLevel = 'RED';
     panicText = 'THINK ABOUT PANIC - Close to SL (-0.8%), big loss';
@@ -603,7 +615,8 @@ async function executeMarketBuy(currentPrice) {
     throw new Error(`Trade amount $${amountUsdt.toFixed(2)} < minimum $${DEFAULTS.MIN_TRADE_USDT}. Increase Total Amount in dashboard or top up USDT. Free: $${freeUsdt.toFixed(2)} | Dashboard: $${dashboardAmount.toFixed(2)}`);
   }
 
-  addLog(`Bounce + 10m FAST UPTREND confirmed - No Dip! Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
+  const discountTxt = state.lastSellPrice ? ` | Discount vs last sell $${Number(state.lastSellPrice).toFixed(4)}: $${(Number(state.lastSellPrice) - currentPrice).toFixed(4)} cheaper` : ' | First trade - no last sell';
+  addLog(`Bounce + CHEAP REBUY confirmed - Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)}${discountTxt} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
 
   const solBalBefore = await getSolAvailableBalance();
 
@@ -631,11 +644,10 @@ async function executeMarketBuy(currentPrice) {
   state.purchasedQty = sellableQty;
   state.takeProfitPrice = Number((state.entryPrice * (1 + DEFAULTS.TAKE_PROFIT_PERCENT)).toFixed(4));
   state.stopLossPrice = Number((state.entryPrice * (1 - DEFAULTS.STOP_LOSS_PERCENT)).toFixed(4));
-  // NEW V6: store exact trailing amounts for THIS trade
   state.trailStartPrice = Number((state.entryPrice * (1 + DEFAULTS.TRAIL_START_PERCENT)).toFixed(4));
   state.trailingStopPrice = null;
 
-  addLog(`BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | Trail Start: $${state.trailStartPrice} (+1.0%) | Hard TP: $${state.takeProfitPrice} (+2.2%) | SL: $${state.stopLossPrice} (-0.8%) | Trend: 10m FAST | Cooldown after sell: 15m`);
+  addLog(`BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | Trail Start: $${state.trailStartPrice} (+1.0%) | Hard TP: $${state.takeProfitPrice} (+2.2%) | SL: $${state.stopLossPrice} (-0.8%) | Strategy: CHEAP REBUY | Cooldown after sell: 15m`);
   await saveStateToDb();
 }
 
@@ -683,11 +695,14 @@ async function executeMarketSell(currentPrice, reason) {
 
   state.inPosition = false; state.entryPrice = null; state.highestPriceSinceEntry = null;
   state.trailingActive = false; state.takeProfitPrice = null; state.stopLossPrice = null; state.trailStartPrice = null; state.trailingStopPrice = null; state.purchasedQty = 0;
+  // V7: Save last sell price for next cheap rebuy
   state.referencePrice = actualExitPrice;
+  state.lastSellPrice = actualExitPrice;
   state.buyTargetPrice = null;
-  // V6: Cooldown is FIXED 15m after EVERY sell - win or loss, no exception
   state.cooldownUntil = Date.now() + DEFAULTS.COOLDOWN_MINUTES * 60 * 1000;
-  addLog(`Cooldown WATCH active for 15m - FIXED. Reference kept at $${state.referencePrice} | Trend stays 10m FAST`);
+  const nextMin = Number((actualExitPrice - DEFAULTS.REBUY_MAX_DISCOUNT).toFixed(4));
+  const nextMax = Number((actualExitPrice - DEFAULTS.REBUY_MIN_DISCOUNT).toFixed(4));
+  addLog(`Cooldown WATCH active for 15m - FIXED. Last sell kept at $${state.referencePrice} | Next buy window: $${nextMin} to $${nextMax} ($0.05-$0.20 cheaper) | NO 10m trend`);
   await saveStateToDb();
 }
 
@@ -741,8 +756,11 @@ async function runTradingCycle() {
       if (!state.referencePrice) {
         state.referencePrice = livePrice;
       }
+      if (!state.lastSellPrice) state.lastSellPrice = state.referencePrice;
       const minsLeft = Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 60000));
-      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Reference $${state.referencePrice.toFixed(4)} | ${minsLeft}m left - watching, not buying | Trend: 10m FAST`);
+      const winMin = state.lastSellPrice ? Number((Number(state.lastSellPrice) - DEFAULTS.REBUY_MAX_DISCOUNT).toFixed(4)) : null;
+      const winMax = state.lastSellPrice ? Number((Number(state.lastSellPrice) - DEFAULTS.REBUY_MIN_DISCOUNT).toFixed(4)) : null;
+      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Last sell $${Number(state.lastSellPrice).toFixed(4)} | Next buy window $${winMin} to $${winMax} | ${minsLeft}m left - watching, not buying | NO 10m trend`);
       await saveStateToDb();
       return;
     }
@@ -755,15 +773,21 @@ async function runTradingCycle() {
 
     await updateTrailingReference(livePrice);
 
+    // V7: CHEAP REBUY CHECK FIRST - must be $0.05-$0.20 cheaper than last sell
+    const cheapCheck = checkCheapRebuy(livePrice);
+    if (!cheapCheck.allowed) {
+      addLog(cheapCheck.reason);
+      await saveStateToDb();
+      return;
+    }
+
+    // V7: BOUNCE CHECK ONLY - NO 10m trend
     const bounceConfirmed = !state.requireBounceTick || prevPrice === null || livePrice > prevPrice;
     if (bounceConfirmed) {
-      const uptrend = await isUptrend(livePrice);
-      if (!uptrend) {
-        await saveStateToDb();
-        return;
-      }
+      addLog(cheapCheck.reason);
       await executeMarketBuy(livePrice);
     } else {
+      addLog(`BOUNCE NOT CONFIRMED: Price $${livePrice.toFixed(4)} did not tick up from $${prevPrice !== null ? prevPrice.toFixed(4) : 'none'} - waiting for bounce | Cheap rebuy was OK`);
       await saveStateToDb();
     }
   } catch (error) {
@@ -789,14 +813,17 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL/USDT Spot Bot Backend - V6',
+    service: 'SOL/USDT Spot Bot Backend - V7',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
     lastPrice: state.lastPrice,
     inPosition: state.inPosition,
     referencePrice: state.referencePrice,
+    lastSellPrice: state.lastSellPrice,
     buyTargetPrice: state.buyTargetPrice,
+    buyWindowMin: state.lastSellPrice ? Number((Number(state.lastSellPrice) - DEFAULTS.REBUY_MAX_DISCOUNT).toFixed(4)) : null,
+    buyWindowMax: state.lastSellPrice ? Number((Number(state.lastSellPrice) - DEFAULTS.REBUY_MIN_DISCOUNT).toFixed(4)) : null,
     takeProfitPrice: state.takeProfitPrice,
     stopLossPrice: state.stopLossPrice,
     trailStartPrice: state.trailStartPrice,
@@ -804,10 +831,10 @@ app.get('/', (req, res) => {
     highestPriceSinceEntry: state.highestPriceSinceEntry,
     trailingActive: state.trailingActive,
     trailingInfo: getTrailingInfo(),
-    adaptiveMode: 'FAST_10M',
+    adaptiveMode: 'NO_TREND',
     adaptiveLabel: getAdaptiveLabel(),
     lastTradeOutcome: state.lastTradeOutcome,
-    configSummary: 'V6: 10m ONLY | Cooldown 15m FIXED | TP +2.2% | SL -0.8% | Trail +1.0% / -0.4%',
+    configSummary: 'V7: CHEAP REBUY $0.05-$0.20 cheaper, NO 10m trend | Cooldown 15m FIXED | TP +2.2% | SL -0.8% | Trail +1.0% / -0.4%',
     statsToday: {
       trades: state.tradesToday,
       wins: state.winsToday, losses: state.lossesToday,
@@ -836,20 +863,25 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         stopLossPercent: DEFAULTS.STOP_LOSS_PERCENT,
         trailStartPercent: DEFAULTS.TRAIL_START_PERCENT,
         trailPullbackPercent: DEFAULTS.TRAIL_PULLBACK_PERCENT,
+        rebuyMinDiscount: DEFAULTS.REBUY_MIN_DISCOUNT,
+        rebuyMaxDiscount: DEFAULTS.REBUY_MAX_DISCOUNT,
         cooldownMinutes: DEFAULTS.COOLDOWN_MINUTES,
         maxTradesPerDay: 'UNLIMITED - 24/7 (but 15m cooldown after every sell)',
         maxConsecutiveLosses: DEFAULTS.MAX_CONSECUTIVE_LOSSES,
         activeHoursWAT: '24/7 - No Restriction',
-        adaptiveMode: 'FAST_10M',
+        adaptiveMode: 'NO_TREND',
         adaptiveLabel: getAdaptiveLabel(),
         lastTradeOutcome: state.lastTradeOutcome,
-        trendWindow10m: DEFAULTS.PRICE_WINDOW_10M,
+        trendWindow10m: null,
       },
       market: {
         dateWAT: state.currentDate, lastPrice: state.lastPrice,
         rollingAvg: getRollingAverage(state.priceHistory),
-        rollingAvg10m: getRollingAverage(state.priceHistory.slice(-DEFAULTS.PRICE_WINDOW_10M)),
-        referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice,
+        referencePrice: state.referencePrice,
+        lastSellPrice: state.lastSellPrice,
+        buyWindowMin: state.lastSellPrice ? Number((Number(state.lastSellPrice) - DEFAULTS.REBUY_MAX_DISCOUNT).toFixed(4)) : null,
+        buyWindowMax: state.lastSellPrice ? Number((Number(state.lastSellPrice) - DEFAULTS.REBUY_MIN_DISCOUNT).toFixed(4)) : null,
+        buyTargetPrice: state.buyTargetPrice,
         cooldownUntil: state.cooldownUntil,
       },
       position: {
@@ -858,10 +890,10 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         takeProfitPrice: state.takeProfitPrice, stopLossPrice: state.stopLossPrice,
         trailStartPrice: state.trailStartPrice, trailingStopPrice: state.trailingStopPrice,
         purchasedQty: state.purchasedQty,
-        trailing, // NEW V6: full trailing $ amounts for THIS trade
+        trailing,
       },
       liveProfit,
-      trailing, // NEW V6: also at top level for dashboard
+      trailing,
       accountBalance,
       statsToday: {
         trades: state.tradesToday,
@@ -920,8 +952,10 @@ app.post('/api/admin/resume', requireAdminAuth, async (req, res) => {
 app.post('/api/admin/reset-anchor', requireAdminAuth, async (req, res) => {
   try {
     if (state.inPosition) return res.status(400).json({ error: 'Cannot reset anchor while holding an open position.' });
-    const price = await fetchLivePrice(); state.lastPrice = price; await setReferencePrice(price);
-    res.json({ message: 'Reference price reset', referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice });
+    const price = await fetchLivePrice(); state.lastPrice = price;
+    state.lastSellPrice = null;
+    await setReferencePrice(price);
+    res.json({ message: 'Reference price reset - last sell cleared, next buy is a fresh first trade', referencePrice: state.referencePrice, lastSellPrice: state.lastSellPrice, buyTargetPrice: state.buyTargetPrice });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -942,7 +976,7 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V6: 10m ONLY | Cooldown 15m FIXED | TP +2.2% | SL -0.8% | Trail +1.0% / -0.4%`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V7: CHEAP REBUY $0.05-$0.20 cheaper, NO 10m trend | Cooldown 15m FIXED | TP +2.2% | SL -0.8% | Trail +1.0% / -0.4%`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
