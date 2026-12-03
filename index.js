@@ -19,31 +19,35 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS & CONSTANTS - V7 + DROP GUARD
+// 1. STRATEGY DEFAULTS & CONSTANTS - V8 - 2x HARD SELL, NO SL, NO TRAIL + FLOOR $56
 // ==========================================
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT',
   TRADE_AMOUNT_USDT: 5.5,
   MIN_TRADE_USDT: 5.10,
-  TAKE_PROFIT_PERCENT: 0.022, // +2.2% - Hard TP, unchanged
-  STOP_LOSS_PERCENT: 0.01, // -1.0% - Hard SL
-  TRAIL_START_PERCENT: 0.008, // +0.8% - V7 CHANGED from +1.0% - trail starts earlier
-  TRAIL_PULLBACK_PERCENT: 0.004, // -0.4% - unchanged
+  // V8 - 2x HARD SELL, NO PULLBACK
+  HARD_SELL_1_PERCENT: 0.008, // +0.8% - SELL IMMEDIATELY - MAIN SELL
+  HARD_SELL_2_PERCENT: 0.022, // +2.2% - SELL IMMEDIATELY - BACKUP (was Hard TP)
+  TAKE_PROFIT_PERCENT: 0.022, // +2.2% - kept for compat = HARD SELL 2
+  // SL REMOVED - NO SL
+  // TRAIL REMOVED - NO TRAIL_START, NO PULLBACK
   REQUIRE_BOUNCE_TICK: true,
   PRICE_WINDOW_SIZE: 20, // 10m ONLY - 20 x 30s = 10m
   PRICE_WINDOW_10M: 20, // 20 x 30s = 10m - FIXED MODE
   // V7 SMART 10m - stricter
-  TREND_MIN_EDGE_PERCENT: 0.0005, // price must be at least +0.05% above 10m avg, not just $0.01 above
-  TREND_MAX_EXTEND_PERCENT: 0.008, // price must NOT be more than +0.8% above 10m avg - no chasing top
-  TREND_MOMENTUM_MIN: 0.0002, // recent 5 avg must be at least +0.02% above old 5 avg - avg must be rising
-  // NEW RULE: DROP GUARD -1.5% in 10m
-  DROP_GUARD_PERCENT: 0.015, // if price is more than -1.5% below price 10 min ago, DO NOT BUY even if Smart 10m says buy
-  FEE_RATE_PER_SIDE: 0.001, // 0.10% per side
+  TREND_MIN_EDGE_PERCENT: 0.0005,
+  TREND_MAX_EXTEND_PERCENT: 0.008,
+  TREND_MOMENTUM_MIN: 0.0002,
+  // DROP GUARD -1.5% in 10m
+  DROP_GUARD_PERCENT: 0.015,
+  // NEW: FLOOR GUARD - DO NOT BUY IF SOL <= $56
+  MIN_PRICE_FLOOR: 56.00, // if livePrice <= 56.00, DO NOT BUY
+  FEE_RATE_PER_SIDE: 0.001,
   MAX_CONSECUTIVE_LOSSES: 4,
-  DAILY_LOSS_PERCENT_OF_AMOUNT: 0.08, // 8% of $5.50 = $0.44
+  DAILY_LOSS_PERCENT_OF_AMOUNT: 0.08,
   MAX_DAILY_LOSS_USDT: 0.44,
-  COOLDOWN_MINUTES: 15, // after EVERY sell, win or loss
-  POLL_INTERVAL_MS: 30 * 1000,
+  COOLDOWN_MINUTES: 15,
+  POLL_INTERVAL_MS: 30 * 1000, // 30s - AS IT WAS
   TIMEZONE: 'Africa/Lagos',
 };
 
@@ -133,11 +137,13 @@ let state = {
   inPosition: false,
   entryPrice: null,
   highestPriceSinceEntry: null,
-  trailingActive: false,
-  takeProfitPrice: null,
-  stopLossPrice: null,
-  trailStartPrice: null,
-  trailingStopPrice: null,
+  trailingActive: false, // V8: kept for compat, always false - NO TRAIL
+  takeProfitPrice: null, // V8: = HARD SELL 2
+  stopLossPrice: null, // V8: REMOVED - always null
+  trailStartPrice: null, // V8: REMOVED - replaced by hardSell1Price
+  trailingStopPrice: null, // V8: REMOVED - always null
+  hardSell1Price: null, // V8 NEW
+  hardSell2Price: null, // V8 NEW
   purchasedQty: 0,
   tradesToday: 0,
   consecutiveLosses: 0,
@@ -201,8 +207,14 @@ async function initDatabase() {
         : [],
       adaptiveMode: 'SMART_10M',
       lastTradeOutcome: res.rows[0].data.lastTradeOutcome || null,
-      trailStartPrice: res.rows[0].data.entryPrice ? Number((res.rows[0].data.entryPrice * (1 + DEFAULTS.TRAIL_START_PERCENT)).toFixed(4)) : (res.rows[0].data.trailStartPrice || null),
-      trailingStopPrice: res.rows[0].data.trailingStopPrice || null,
+      // V8: force old trail/SL to off on reload
+      trailingActive: false,
+      stopLossPrice: null,
+      trailingStopPrice: null,
+      trailStartPrice: null,
+      hardSell1Price: res.rows[0].data.entryPrice ? Number((res.rows[0].data.entryPrice * (1 + DEFAULTS.HARD_SELL_1_PERCENT)).toFixed(4)) : null,
+      hardSell2Price: res.rows[0].data.entryPrice ? Number((res.rows[0].data.entryPrice * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4)) : null,
+      takeProfitPrice: res.rows[0].data.entryPrice ? Number((res.rows[0].data.entryPrice * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4)) : null,
     };
   } else {
     state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt);
@@ -329,78 +341,82 @@ function getRollingAverage(prices) {
 }
 
 function getAdaptiveLabel() {
-  return '10m SMART + DROP GUARD';
+  return '10m SMART + DROP GUARD + FLOOR $56';
 }
 
 // ==========================================
-// NEW RULE: DROP GUARD -1.5% in 10m
-// If price now is more than -1.5% below price 10 min ago, DO NOT BUY
-// even if Smart 10m says buy. This stops buying a crash / falling knife.
+// NEW RULE: FLOOR GUARD - DO NOT BUY IF SOL <= $56
+// ==========================================
+function getFloorGuard(livePrice) {
+  const blocked = Number(livePrice) <= DEFAULTS.MIN_PRICE_FLOOR;
+  return {
+    blocked,
+    floor: DEFAULTS.MIN_PRICE_FLOOR,
+    priceNow: Number(livePrice),
+    reason: blocked ? `SOL $${Number(livePrice).toFixed(4)} <= $${DEFAULTS.MIN_PRICE_FLOOR.toFixed(2)} Floor - DO NOT BUY, too low` : 'Floor Guard OK - Price above $56',
+  };
+}
+
+// ==========================================
+// DROP GUARD -1.5% in 10m
 // ==========================================
 function getDropGuard(livePrice) {
   const history = state.priceHistory || [];
-  // history already includes livePrice (pushed in runTradingCycle before check)
-  // Need at least 10 polls (5 min) to have a meaningful 10m comparison, else allow buy
   if (history.length < 10) {
     return { blocked: false, dropPct: 0, price10mAgo: null, priceNow: livePrice, reason: 'Not enough 10m data yet' };
   }
-  // Price 10 min ago = 20 polls ago. If we don't have 20 yet, use oldest we have.
   const idx10mAgo = history.length >= 20 ? history.length - 20 : 0;
   const price10mAgo = Number(history[idx10mAgo]);
   const priceNow = Number(livePrice);
   if (!price10mAgo || !priceNow) return { blocked: false, dropPct: 0, price10mAgo, priceNow };
   const dropPct = Number((((priceNow - price10mAgo) / price10mAgo) * 100).toFixed(3));
-  const blocked = dropPct < -(DEFAULTS.DROP_GUARD_PERCENT * 100); // dropPct < -1.5
+  const blocked = dropPct < -(DEFAULTS.DROP_GUARD_PERCENT * 100);
   return { blocked, dropPct, price10mAgo, priceNow, reason: blocked ? 'Price dropped more than -1.5% in 10m' : 'Drop Guard OK' };
 }
 
-function getTrailingInfo() {
+// V8: HARD SELL INFO - replaces getTrailingInfo()
+function getHardSellInfo() {
   if (!state.inPosition || !state.entryPrice || !state.purchasedQty) {
     return {
-      trailStartPrice: null,
-      trailStartProfitGross: null,
-      trailStartProfitNet: null,
-      trailingStopPrice: null,
-      trailingStopProfitGross: null,
-      trailingStopProfitNet: null,
-      trailingActive: false,
-      distanceToTrailStartUsdt: null,
-      distanceToTrailStartPercent: null,
-      trailStartText: 'No position',
-      trailStopText: 'No position',
+      hardSell1Price: null, hardSell1ProfitGross: null, hardSell1ProfitNet: null,
+      hardSell2Price: null, hardSell2ProfitGross: null, hardSell2ProfitNet: null,
+      trailingActive: false, trailingStopPrice: null,
+      distanceToHardSell1Usdt: null, distanceToHardSell1Percent: null,
+      hardSell1Text: 'No position', hardSell2Text: 'No position',
+      // compat for dashboard that still reads trailing fields
+      trailStartPrice: null, trailStartProfitGross: null, trailStartProfitNet: null,
+      trailingStopProfitGross: null, trailingStopProfitNet: null,
+      trailStartText: 'NO TRAIL - 2x HARD SELL', trailStopText: 'NO TRAIL - 2x HARD SELL',
     };
   }
   const entry = Number(state.entryPrice);
   const qty = Number(state.purchasedQty);
-  const peak = Number(state.highestPriceSinceEntry || entry);
-  const trailStart = Number((entry * (1 + DEFAULTS.TRAIL_START_PERCENT)).toFixed(4));
-  const trailStop = state.trailingActive ? Number((peak * (1 - DEFAULTS.TRAIL_PULLBACK_PERCENT)).toFixed(4)) : null;
+  const hs1 = Number((entry * (1 + DEFAULTS.HARD_SELL_1_PERCENT)).toFixed(4));
+  const hs2 = Number((entry * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4));
   const calcNet = (exitPrice) => {
     const gross = (exitPrice - entry) * qty;
     const fees = (entry * qty + exitPrice * qty) * DEFAULTS.FEE_RATE_PER_SIDE;
     return { gross: Number(gross.toFixed(4)), net: Number((gross - fees).toFixed(4)) };
   };
-  const atStart = calcNet(trailStart);
-  const atStop = trailStop ? calcNet(trailStop) : { gross: null, net: null };
+  const at1 = calcNet(hs1);
+  const at2 = calcNet(hs2);
   const now = Number(state.lastPrice || entry);
   return {
-    trailStartPrice: trailStart,
-    trailStartProfitGross: atStart.gross,
-    trailStartProfitNet: atStart.net,
-    trailingStopPrice: trailStop,
-    trailingStopProfitGross: atStop.gross,
-    trailingStopProfitNet: atStop.net,
-    trailingActive: !!state.trailingActive,
-    distanceToTrailStartUsdt: Number(((trailStart - now) * qty).toFixed(4)),
-    distanceToTrailStartPercent: Number((((trailStart - now) / entry) * 100).toFixed(3)),
-    trailStartText: state.trailingActive
-      ? `TRAIL ACTIVE - Started at $${trailStart} (+0.8%)`
-      : `Trail starts at $${trailStart} (+0.8%) - Need +$${Math.max(0, (trailStart - now)).toFixed(4)} more`,
-    trailStopText: trailStop
-      ? `If price falls to $${trailStop} (-0.4% from peak $${peak}) bot sells for +$${atStop.net} net`
-      : `No trail stop yet - waiting for $${trailStart}`,
+    hardSell1Price: hs1, hardSell1ProfitGross: at1.gross, hardSell1ProfitNet: at1.net,
+    hardSell2Price: hs2, hardSell2ProfitGross: at2.gross, hardSell2ProfitNet: at2.net,
+    trailingActive: false, trailingStopPrice: null,
+    distanceToHardSell1Usdt: Number(((hs1 - now) * qty).toFixed(4)),
+    distanceToHardSell1Percent: Number((((hs1 - now) / entry) * 100).toFixed(3)),
+    hardSell1Text: `HARD SELL 1 at $${hs1} (+0.8%) - Need +$${Math.max(0, (hs1 - now)).toFixed(4)} more`,
+    hardSell2Text: `HARD SELL 2 at $${hs2} (+2.2%)`,
+    trailStartPrice: hs1, trailStartProfitGross: at1.gross, trailStartProfitNet: at1.net,
+    trailingStopProfitGross: null, trailingStopProfitNet: null,
+    trailStartText: `HARD SELL 1 at $${hs1} (+0.8%) - SELL IMMEDIATELY`,
+    trailStopText: 'NO TRAIL - NO PULLBACK',
   };
 }
+// Keep old name for dashboard compat
+function getTrailingInfo() { return getHardSellInfo(); }
 
 async function resetDailyStats(newDateStr) {
   if (state.currentDate) {
@@ -421,14 +437,14 @@ async function resetDailyStats(newDateStr) {
   state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt);
   state.adaptiveMode = 'SMART_10M';
   state.lastTradeOutcome = null;
-  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Trend: 10m SMART + DROP GUARD -1.5% | Cooldown: 15m | SL -1.0% | Trail +0.8% / -0.4%`);
+  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Trend: 10m SMART + DROP GUARD -1.5% + FLOOR $56 | Cooldown: 15m | 2x HARD SELL +0.8% / +2.2% | NO SL | NO TRAIL`);
   await saveStateToDb();
 }
 
 async function setReferencePrice(price) {
   state.referencePrice = price;
   state.buyTargetPrice = null;
-  addLog(`Reference price set to $${price.toFixed(4)} | No Dip - Buy on Smart Trend + Drop Guard + Bounce`);
+  addLog(`Reference price set to $${price.toFixed(4)} | No Dip - Buy on Smart Trend + Drop Guard + Floor $56 + Bounce`);
   await saveStateToDb();
 }
 
@@ -480,11 +496,11 @@ async function isUptrend(livePrice) {
 }
 
 // ==========================================
-// 5b. LIVE PROFIT + REAL BALANCE HELPERS
+// 5b. LIVE PROFIT + REAL BALANCE HELPERS - V8 NO SL
 // ==========================================
 function calcLiveProfit() {
   const dailyClosed = Number(state.dailyPnlUsdt || 0);
-  const trailing = getTrailingInfo();
+  const trailing = getHardSellInfo();
   if (!state.inPosition || !state.entryPrice || !state.lastPrice || !state.purchasedQty) {
     return {
       status: 'WAITING',
@@ -533,17 +549,15 @@ function calcLiveProfit() {
   const dayLossCovered = dailyClosed >= 0 ? true : combinedWithDay >= 0;
   const needToCoverDayLoss = dayLossCovered ? 0 : Number(Math.abs(combinedWithDay).toFixed(4));
   const priceToCoverDayLoss = dayLossCovered ? null : Number((entry + ((fees - dailyClosed) / qty)).toFixed(4));
-  const sl = Number(state.stopLossPrice || 0);
-  const distanceToSlUsdt = sl ? Number(((now - sl) * qty).toFixed(4)) : null;
-  const distanceToSlPercent = sl ? Number((((now - sl) / entry) * 100).toFixed(3)) : null;
+  // V8: NO SL - distance is to HARD SELL 1
+  const hs1 = Number(state.hardSell1Price || 0);
+  const distanceToSlUsdt = null;
+  const distanceToSlPercent = null;
   let panicLevel = 'GREEN';
   let panicText = 'HOLD - In profit, fees covered';
-  if (net < 0 && distanceToSlPercent !== null && distanceToSlPercent < 0.35) {
-    panicLevel = 'RED';
-    panicText = 'THINK ABOUT PANIC - Close to SL (-1.0%), big loss';
-  } else if (net < 0) {
+  if (net < 0) {
     panicLevel = 'YELLOW';
-    panicText = 'WATCH - In loss, but still far from SL (-1.0%)';
+    panicText = 'WATCH - In loss, NO SL - will hold until HARD SELL 1 or manual sell';
   } else if (!feeCovered) {
     panicLevel = 'YELLOW';
     panicText = 'WATCH - Small profit, fees not covered yet';
@@ -572,8 +586,10 @@ function calcLiveProfit() {
     priceToCoverDayLoss,
     distanceToSlUsdt,
     distanceToSlPercent,
-    stopLossPrice: sl,
-    takeProfitPrice: Number(state.takeProfitPrice || 0),
+    stopLossPrice: null,
+    takeProfitPrice: Number(state.hardSell2Price || 0),
+    hardSell1Price: hs1,
+    hardSell2Price: Number(state.hardSell2Price || 0),
     panicLevel,
     panicText,
     trailing,
@@ -652,7 +668,7 @@ async function executeMarketBuy(currentPrice) {
     throw new Error(`Trade amount $${amountUsdt.toFixed(2)} < minimum $${DEFAULTS.MIN_TRADE_USDT}. Increase Total Amount in dashboard or top up USDT. Free: $${freeUsdt.toFixed(2)} | Dashboard: $${dashboardAmount.toFixed(2)}`);
   }
 
-  addLog(`Bounce + DROP GUARD OK + SMART 10m UPTREND confirmed - No Dip! Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
+  addLog(`Bounce + DROP GUARD OK + FLOOR OK + SMART 10m UPTREND confirmed - No Dip! Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
 
   const solBalBefore = await getSolAvailableBalance();
 
@@ -678,12 +694,15 @@ async function executeMarketBuy(currentPrice) {
   state.highestPriceSinceEntry = state.entryPrice;
   state.trailingActive = false;
   state.purchasedQty = sellableQty;
-  state.takeProfitPrice = Number((state.entryPrice * (1 + DEFAULTS.TAKE_PROFIT_PERCENT)).toFixed(4));
-  state.stopLossPrice = Number((state.entryPrice * (1 - DEFAULTS.STOP_LOSS_PERCENT)).toFixed(4));
-  state.trailStartPrice = Number((state.entryPrice * (1 + DEFAULTS.TRAIL_START_PERCENT)).toFixed(4));
+  // V8: 2x HARD SELL
+  state.hardSell1Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_1_PERCENT)).toFixed(4));
+  state.hardSell2Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4));
+  state.takeProfitPrice = state.hardSell2Price;
+  state.stopLossPrice = null;
+  state.trailStartPrice = null;
   state.trailingStopPrice = null;
 
-  addLog(`BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | Trail Start: $${state.trailStartPrice} (+0.8%) | Hard TP: $${state.takeProfitPrice} (+2.2%) | SL: $${state.stopLossPrice} (-1.0%) | Trend: 10m SMART + DROP GUARD OK | Cooldown after sell: 15m`);
+  addLog(`BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | HARD SELL 1: $${state.hardSell1Price} (+0.8%) | HARD SELL 2: $${state.hardSell2Price} (+2.2%) | NO SL | NO TRAIL | Trend: 10m SMART + DROP GUARD + FLOOR $56 OK | Cooldown after sell: 15m`);
   await saveStateToDb();
 }
 
@@ -694,7 +713,7 @@ async function executeMarketSell(currentPrice, reason) {
   if (qtyToSell <= 0) {
     addLog('Warning: No SOL balance found to sell. Resetting position state.');
     state.inPosition = false; state.entryPrice = null; state.highestPriceSinceEntry = null;
-    state.trailingActive = false; state.takeProfitPrice = null; state.stopLossPrice = null; state.trailStartPrice = null; state.trailingStopPrice = null; state.purchasedQty = 0;
+    state.trailingActive = false; state.takeProfitPrice = null; state.stopLossPrice = null; state.trailStartPrice = null; state.trailingStopPrice = null; state.hardSell1Price = null; state.hardSell2Price = null; state.purchasedQty = 0;
     await saveStateToDb();
     return;
   }
@@ -730,16 +749,16 @@ async function executeMarketSell(currentPrice, reason) {
   state.lastTradeOutcome = record.outcome;
 
   state.inPosition = false; state.entryPrice = null; state.highestPriceSinceEntry = null;
-  state.trailingActive = false; state.takeProfitPrice = null; state.stopLossPrice = null; state.trailStartPrice = null; state.trailingStopPrice = null; state.purchasedQty = 0;
+  state.trailingActive = false; state.takeProfitPrice = null; state.stopLossPrice = null; state.trailStartPrice = null; state.trailingStopPrice = null; state.hardSell1Price = null; state.hardSell2Price = null; state.purchasedQty = 0;
   state.referencePrice = actualExitPrice;
   state.buyTargetPrice = null;
   state.cooldownUntil = Date.now() + DEFAULTS.COOLDOWN_MINUTES * 60 * 1000;
-  addLog(`Cooldown WATCH active for 15m - FIXED. Reference kept at $${state.referencePrice} | Trend stays 10m SMART + DROP GUARD`);
+  addLog(`Cooldown WATCH active for 15m - FIXED. Reference kept at $${state.referencePrice} | Trend stays 10m SMART + DROP GUARD + FLOOR $56`);
   await saveStateToDb();
 }
 
 // ==========================================
-// 7. MAIN TRADING ENGINE LOOP
+// 7. MAIN TRADING ENGINE LOOP - V8
 // ==========================================
 async function runTradingCycle() {
   if (!state.isRunning) return;
@@ -753,29 +772,23 @@ async function runTradingCycle() {
     state.priceHistory.push(livePrice);
     if (state.priceHistory.length > DEFAULTS.PRICE_WINDOW_SIZE) state.priceHistory.shift();
 
+    // --- IN POSITION: 2x HARD SELL ONLY, NO SL, NO TRAIL ---
     if (state.inPosition && state.entryPrice) {
       if (state.highestPriceSinceEntry === null || livePrice > state.highestPriceSinceEntry) {
         state.highestPriceSinceEntry = livePrice;
       }
-      const trailActivationPrice = state.entryPrice * (1 + DEFAULTS.TRAIL_START_PERCENT);
-      state.trailStartPrice = Number(trailActivationPrice.toFixed(4));
-      if (livePrice >= trailActivationPrice) state.trailingActive = true;
-      const trailingStopPrice = state.trailingActive
-        ? Number((state.highestPriceSinceEntry * (1 - DEFAULTS.TRAIL_PULLBACK_PERCENT)).toFixed(4))
-        : null;
-      state.trailingStopPrice = trailingStopPrice;
-      if (trailingStopPrice !== null && livePrice <= trailingStopPrice) {
-        await executeMarketSell(livePrice, `TRAILING_TP (peak $${state.highestPriceSinceEntry.toFixed(4)}, trail start $${state.trailStartPrice}, pull -0.4%)`);
-      } else if (livePrice >= state.takeProfitPrice) {
-        await executeMarketSell(livePrice, 'HARD_TAKE_PROFIT (+2.2%)');
-      } else if (livePrice <= state.stopLossPrice) {
-        await executeMarketSell(livePrice, 'STOP_LOSS (-1.0%)');
+      // Re-calc in case of reload
+      if (!state.hardSell1Price) state.hardSell1Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_1_PERCENT)).toFixed(4));
+      if (!state.hardSell2Price) state.hardSell2Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4));
+      state.takeProfitPrice = state.hardSell2Price;
+
+      if (livePrice >= state.hardSell1Price) {
+        await executeMarketSell(livePrice, 'HARD_SELL_1 (+0.8%)');
+      } else if (livePrice >= state.hardSell2Price) {
+        await executeMarketSell(livePrice, 'HARD_SELL_2 (+2.2%)');
       } else {
-        const t = getTrailingInfo();
-        const trailInfo = state.trailingActive
-          ? ` | TRAIL ACTIVE: Trail Stop $${trailingStopPrice} (sell for +$${t.trailingStopProfitNet} net if hit)`
-          : ` | Trail Starts @ $${state.trailStartPrice} (+0.8%, +$${t.trailStartProfitNet} net if sold there) - Need +$${Math.max(0, state.trailStartPrice - livePrice).toFixed(4)} more`;
-        addLog(`Holding SOL | Now: $${livePrice.toFixed(4)} | Peak: $${state.highestPriceSinceEntry.toFixed(4)}${trailInfo} | Hard TP $${state.takeProfitPrice} | Hard SL $${state.stopLossPrice}`);
+        const hs = getHardSellInfo();
+        addLog(`Holding SOL | Now: $${livePrice.toFixed(4)} | Entry: $${state.entryPrice.toFixed(4)} | Peak: $${state.highestPriceSinceEntry.toFixed(4)} | HARD SELL 1 $${state.hardSell1Price} (+0.8%, +$${hs.hardSell1ProfitNet} net if sold there) - Need +$${Math.max(0, state.hardSell1Price - livePrice).toFixed(4)} more | HARD SELL 2 $${state.hardSell2Price} (+2.2%) | NO SL | NO TRAIL`);
       }
       await saveStateToDb();
       return;
@@ -789,7 +802,7 @@ async function runTradingCycle() {
         state.referencePrice = livePrice;
       }
       const minsLeft = Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 60000));
-      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Reference $${state.referencePrice.toFixed(4)} | ${minsLeft}m left - watching, not buying | Trend: 10m SMART + DROP GUARD`);
+      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Reference $${state.referencePrice.toFixed(4)} | ${minsLeft}m left - watching, not buying | Trend: 10m SMART + DROP GUARD + FLOOR $56`);
       await saveStateToDb();
       return;
     }
@@ -802,8 +815,15 @@ async function runTradingCycle() {
 
     await updateTrailingReference(livePrice);
 
-    // --- NEW RULE: DROP GUARD - CHECK FIRST, BEFORE SMART 10m / BOUNCE ---
-    // If price is more than -1.5% below price 10 min ago, DO NOT BUY even if Smart 10m says buy
+    // --- NEW: FLOOR GUARD - CHECK FIRST ---
+    const floorGuard = getFloorGuard(livePrice);
+    if (floorGuard.blocked) {
+      addLog(`⛔ FLOOR GUARD BLOCKED | SOL $${livePrice.toFixed(4)} <= $${DEFAULTS.MIN_PRICE_FLOOR.toFixed(2)} Floor - DO NOT BUY, too low, waiting for price above $56`);
+      await saveStateToDb();
+      return;
+    }
+
+    // --- DROP GUARD ---
     const dropGuard = getDropGuard(livePrice);
     if (dropGuard.blocked) {
       addLog(`⛔ DROP GUARD BLOCKED | Price dropped ${dropGuard.dropPct}% in 10m | 10m ago $${dropGuard.price10mAgo.toFixed(4)} -> Now $${dropGuard.priceNow.toFixed(4)} | More than -1.5% - DO NOT BUY even if Smart 10m says buy`);
@@ -845,7 +865,7 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL/USDT Spot Bot Backend - V7 + DROP GUARD',
+    service: 'SOL/USDT Spot Bot Backend - V8 - 2x HARD SELL + FLOOR $56',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
@@ -854,17 +874,21 @@ app.get('/', (req, res) => {
     referencePrice: state.referencePrice,
     buyTargetPrice: state.buyTargetPrice,
     takeProfitPrice: state.takeProfitPrice,
-    stopLossPrice: state.stopLossPrice,
-    trailStartPrice: state.trailStartPrice,
-    trailingStopPrice: state.trailingStopPrice,
+    hardSell1Price: state.hardSell1Price,
+    hardSell2Price: state.hardSell2Price,
+    stopLossPrice: null,
+    trailStartPrice: null,
+    trailingStopPrice: null,
     highestPriceSinceEntry: state.highestPriceSinceEntry,
-    trailingActive: state.trailingActive,
-    trailingInfo: getTrailingInfo(),
+    trailingActive: false,
+    trailingInfo: getHardSellInfo(),
+    hardSellInfo: getHardSellInfo(),
     adaptiveMode: 'SMART_10M',
     adaptiveLabel: getAdaptiveLabel(),
     lastTradeOutcome: state.lastTradeOutcome,
     dropGuard: getDropGuard(state.lastPrice || 0),
-    configSummary: 'V7: 10m SMART + DROP GUARD -1.5% | Cooldown 15m FIXED | TP +2.2% | SL -1.0% | Trail +0.8% / -0.4%',
+    floorGuard: getFloorGuard(state.lastPrice || 0),
+    configSummary: 'V8: 10m SMART + DROP GUARD -1.5% + FLOOR $56 | Cooldown 15m FIXED | HARD SELL 1 +0.8% | HARD SELL 2 +2.2% | NO SL | NO TRAIL | NO PULLBACK',
     statsToday: {
       trades: state.tradesToday,
       wins: state.winsToday, losses: state.lossesToday,
@@ -880,8 +904,9 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
     const weeklyReport = await getWeeklyReport();
     const liveProfit = calcLiveProfit();
     const accountBalance = await getRealAccountBalance();
-    const trailing = getTrailingInfo();
+    const trailing = getHardSellInfo();
     const dropGuard = getDropGuard(state.lastPrice || 0);
+    const floorGuard = getFloorGuard(state.lastPrice || 0);
     res.json({
       network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
       status: state.isRunning ? 'RUNNING' : 'PAUSED',
@@ -891,9 +916,11 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         maxDailyLossUsdt: state.maxDailyLossUsdt,
         requireBounceTick: state.requireBounceTick,
         takeProfitPercent: DEFAULTS.TAKE_PROFIT_PERCENT,
-        stopLossPercent: DEFAULTS.STOP_LOSS_PERCENT,
-        trailStartPercent: DEFAULTS.TRAIL_START_PERCENT,
-        trailPullbackPercent: DEFAULTS.TRAIL_PULLBACK_PERCENT,
+        hardSell1Percent: DEFAULTS.HARD_SELL_1_PERCENT,
+        hardSell2Percent: DEFAULTS.HARD_SELL_2_PERCENT,
+        stopLossPercent: null,
+        trailStartPercent: null,
+        trailPullbackPercent: null,
         cooldownMinutes: DEFAULTS.COOLDOWN_MINUTES,
         maxTradesPerDay: 'UNLIMITED - 24/7 (but 15m cooldown after every sell)',
         maxConsecutiveLosses: DEFAULTS.MAX_CONSECUTIVE_LOSSES,
@@ -907,6 +934,8 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         trendMomentumMin: DEFAULTS.TREND_MOMENTUM_MIN,
         dropGuardPercent: DEFAULTS.DROP_GUARD_PERCENT,
         dropGuardThreshold: '-1.5% in 10m',
+        minPriceFloor: DEFAULTS.MIN_PRICE_FLOOR,
+        floorGuard: 'DO NOT BUY if SOL <= $56.00',
       },
       market: {
         dateWAT: state.currentDate, lastPrice: state.lastPrice,
@@ -915,20 +944,24 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice,
         cooldownUntil: state.cooldownUntil,
         dropGuard,
+        floorGuard,
         price10mAgo: dropGuard.price10mAgo,
         dropPct10m: dropGuard.dropPct,
       },
       position: {
         inPosition: state.inPosition, entryPrice: state.entryPrice,
-        highestPriceSinceEntry: state.highestPriceSinceEntry, trailingActive: state.trailingActive,
-        takeProfitPrice: state.takeProfitPrice, stopLossPrice: state.stopLossPrice,
-        trailStartPrice: state.trailStartPrice, trailingStopPrice: state.trailingStopPrice,
+        highestPriceSinceEntry: state.highestPriceSinceEntry, trailingActive: false,
+        takeProfitPrice: state.takeProfitPrice, stopLossPrice: null,
+        hardSell1Price: state.hardSell1Price, hardSell2Price: state.hardSell2Price,
+        trailStartPrice: null, trailingStopPrice: null,
         purchasedQty: state.purchasedQty,
         trailing,
       },
       liveProfit,
       trailing,
+      hardSellInfo: trailing,
       dropGuard,
+      floorGuard,
       accountBalance,
       statsToday: {
         trades: state.tradesToday,
@@ -1009,7 +1042,7 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V7: 10m SMART + DROP GUARD -1.5% | Cooldown 15m FIXED | TP +2.2% | SL -1.0% | Trail +0.8% / -0.4%`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V8: 10m SMART + DROP GUARD -1.5% + FLOOR $56 | Cooldown 15m FIXED | HARD SELL 1 +0.8% | HARD SELL 2 +2.2% | NO SL | NO TRAIL`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
