@@ -19,7 +19,7 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS & CONSTANTS - V7
+// 1. STRATEGY DEFAULTS & CONSTANTS - V7 + DROP GUARD
 // ==========================================
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT',
@@ -36,6 +36,8 @@ const DEFAULTS = {
   TREND_MIN_EDGE_PERCENT: 0.0005, // price must be at least +0.05% above 10m avg, not just $0.01 above
   TREND_MAX_EXTEND_PERCENT: 0.008, // price must NOT be more than +0.8% above 10m avg - no chasing top
   TREND_MOMENTUM_MIN: 0.0002, // recent 5 avg must be at least +0.02% above old 5 avg - avg must be rising
+  // NEW RULE: DROP GUARD -1.5% in 10m
+  DROP_GUARD_PERCENT: 0.015, // if price is more than -1.5% below price 10 min ago, DO NOT BUY even if Smart 10m says buy
   FEE_RATE_PER_SIDE: 0.001, // 0.10% per side
   MAX_CONSECUTIVE_LOSSES: 4,
   DAILY_LOSS_PERCENT_OF_AMOUNT: 0.08, // 8% of $5.50 = $0.44
@@ -327,7 +329,29 @@ function getRollingAverage(prices) {
 }
 
 function getAdaptiveLabel() {
-  return '10m SMART';
+  return '10m SMART + DROP GUARD';
+}
+
+// ==========================================
+// NEW RULE: DROP GUARD -1.5% in 10m
+// If price now is more than -1.5% below price 10 min ago, DO NOT BUY
+// even if Smart 10m says buy. This stops buying a crash / falling knife.
+// ==========================================
+function getDropGuard(livePrice) {
+  const history = state.priceHistory || [];
+  // history already includes livePrice (pushed in runTradingCycle before check)
+  // Need at least 10 polls (5 min) to have a meaningful 10m comparison, else allow buy
+  if (history.length < 10) {
+    return { blocked: false, dropPct: 0, price10mAgo: null, priceNow: livePrice, reason: 'Not enough 10m data yet' };
+  }
+  // Price 10 min ago = 20 polls ago. If we don't have 20 yet, use oldest we have.
+  const idx10mAgo = history.length >= 20 ? history.length - 20 : 0;
+  const price10mAgo = Number(history[idx10mAgo]);
+  const priceNow = Number(livePrice);
+  if (!price10mAgo || !priceNow) return { blocked: false, dropPct: 0, price10mAgo, priceNow };
+  const dropPct = Number((((priceNow - price10mAgo) / price10mAgo) * 100).toFixed(3));
+  const blocked = dropPct < -(DEFAULTS.DROP_GUARD_PERCENT * 100); // dropPct < -1.5
+  return { blocked, dropPct, price10mAgo, priceNow, reason: blocked ? 'Price dropped more than -1.5% in 10m' : 'Drop Guard OK' };
 }
 
 function getTrailingInfo() {
@@ -397,14 +421,14 @@ async function resetDailyStats(newDateStr) {
   state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt);
   state.adaptiveMode = 'SMART_10M';
   state.lastTradeOutcome = null;
-  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Trend: 10m SMART | Cooldown: 15m | SL -1.0% | Trail +0.8% / -0.4%`);
+  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Trend: 10m SMART + DROP GUARD -1.5% | Cooldown: 15m | SL -1.0% | Trail +0.8% / -0.4%`);
   await saveStateToDb();
 }
 
 async function setReferencePrice(price) {
   state.referencePrice = price;
   state.buyTargetPrice = null;
-  addLog(`Reference price set to $${price.toFixed(4)} | No Dip - Buy on Smart Trend + Bounce`);
+  addLog(`Reference price set to $${price.toFixed(4)} | No Dip - Buy on Smart Trend + Drop Guard + Bounce`);
   await saveStateToDb();
 }
 
@@ -628,7 +652,7 @@ async function executeMarketBuy(currentPrice) {
     throw new Error(`Trade amount $${amountUsdt.toFixed(2)} < minimum $${DEFAULTS.MIN_TRADE_USDT}. Increase Total Amount in dashboard or top up USDT. Free: $${freeUsdt.toFixed(2)} | Dashboard: $${dashboardAmount.toFixed(2)}`);
   }
 
-  addLog(`Bounce + SMART 10m UPTREND confirmed - No Dip! Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
+  addLog(`Bounce + DROP GUARD OK + SMART 10m UPTREND confirmed - No Dip! Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
 
   const solBalBefore = await getSolAvailableBalance();
 
@@ -659,7 +683,7 @@ async function executeMarketBuy(currentPrice) {
   state.trailStartPrice = Number((state.entryPrice * (1 + DEFAULTS.TRAIL_START_PERCENT)).toFixed(4));
   state.trailingStopPrice = null;
 
-  addLog(`BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | Trail Start: $${state.trailStartPrice} (+0.8%) | Hard TP: $${state.takeProfitPrice} (+2.2%) | SL: $${state.stopLossPrice} (-1.0%) | Trend: 10m SMART | Cooldown after sell: 15m`);
+  addLog(`BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | Trail Start: $${state.trailStartPrice} (+0.8%) | Hard TP: $${state.takeProfitPrice} (+2.2%) | SL: $${state.stopLossPrice} (-1.0%) | Trend: 10m SMART + DROP GUARD OK | Cooldown after sell: 15m`);
   await saveStateToDb();
 }
 
@@ -710,7 +734,7 @@ async function executeMarketSell(currentPrice, reason) {
   state.referencePrice = actualExitPrice;
   state.buyTargetPrice = null;
   state.cooldownUntil = Date.now() + DEFAULTS.COOLDOWN_MINUTES * 60 * 1000;
-  addLog(`Cooldown WATCH active for 15m - FIXED. Reference kept at $${state.referencePrice} | Trend stays 10m SMART`);
+  addLog(`Cooldown WATCH active for 15m - FIXED. Reference kept at $${state.referencePrice} | Trend stays 10m SMART + DROP GUARD`);
   await saveStateToDb();
 }
 
@@ -765,7 +789,7 @@ async function runTradingCycle() {
         state.referencePrice = livePrice;
       }
       const minsLeft = Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 60000));
-      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Reference $${state.referencePrice.toFixed(4)} | ${minsLeft}m left - watching, not buying | Trend: 10m SMART`);
+      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Reference $${state.referencePrice.toFixed(4)} | ${minsLeft}m left - watching, not buying | Trend: 10m SMART + DROP GUARD`);
       await saveStateToDb();
       return;
     }
@@ -777,6 +801,15 @@ async function runTradingCycle() {
     }
 
     await updateTrailingReference(livePrice);
+
+    // --- NEW RULE: DROP GUARD - CHECK FIRST, BEFORE SMART 10m / BOUNCE ---
+    // If price is more than -1.5% below price 10 min ago, DO NOT BUY even if Smart 10m says buy
+    const dropGuard = getDropGuard(livePrice);
+    if (dropGuard.blocked) {
+      addLog(`⛔ DROP GUARD BLOCKED | Price dropped ${dropGuard.dropPct}% in 10m | 10m ago $${dropGuard.price10mAgo.toFixed(4)} -> Now $${dropGuard.priceNow.toFixed(4)} | More than -1.5% - DO NOT BUY even if Smart 10m says buy`);
+      await saveStateToDb();
+      return;
+    }
 
     const bounceConfirmed = !state.requireBounceTick || prevPrice === null || livePrice > prevPrice;
     if (bounceConfirmed) {
@@ -812,7 +845,7 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL/USDT Spot Bot Backend - V7',
+    service: 'SOL/USDT Spot Bot Backend - V7 + DROP GUARD',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
@@ -830,7 +863,8 @@ app.get('/', (req, res) => {
     adaptiveMode: 'SMART_10M',
     adaptiveLabel: getAdaptiveLabel(),
     lastTradeOutcome: state.lastTradeOutcome,
-    configSummary: 'V7: 10m SMART | Cooldown 15m FIXED | TP +2.2% | SL -1.0% | Trail +0.8% / -0.4%',
+    dropGuard: getDropGuard(state.lastPrice || 0),
+    configSummary: 'V7: 10m SMART + DROP GUARD -1.5% | Cooldown 15m FIXED | TP +2.2% | SL -1.0% | Trail +0.8% / -0.4%',
     statsToday: {
       trades: state.tradesToday,
       wins: state.winsToday, losses: state.lossesToday,
@@ -847,6 +881,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
     const liveProfit = calcLiveProfit();
     const accountBalance = await getRealAccountBalance();
     const trailing = getTrailingInfo();
+    const dropGuard = getDropGuard(state.lastPrice || 0);
     res.json({
       network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
       status: state.isRunning ? 'RUNNING' : 'PAUSED',
@@ -870,6 +905,8 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         trendMinEdgePercent: DEFAULTS.TREND_MIN_EDGE_PERCENT,
         trendMaxExtendPercent: DEFAULTS.TREND_MAX_EXTEND_PERCENT,
         trendMomentumMin: DEFAULTS.TREND_MOMENTUM_MIN,
+        dropGuardPercent: DEFAULTS.DROP_GUARD_PERCENT,
+        dropGuardThreshold: '-1.5% in 10m',
       },
       market: {
         dateWAT: state.currentDate, lastPrice: state.lastPrice,
@@ -877,6 +914,9 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         rollingAvg10m: getRollingAverage(state.priceHistory.slice(-DEFAULTS.PRICE_WINDOW_10M)),
         referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice,
         cooldownUntil: state.cooldownUntil,
+        dropGuard,
+        price10mAgo: dropGuard.price10mAgo,
+        dropPct10m: dropGuard.dropPct,
       },
       position: {
         inPosition: state.inPosition, entryPrice: state.entryPrice,
@@ -888,6 +928,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
       },
       liveProfit,
       trailing,
+      dropGuard,
       accountBalance,
       statsToday: {
         trades: state.tradesToday,
@@ -968,7 +1009,7 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V7: 10m SMART | Cooldown 15m FIXED | TP +2.2% | SL -1.0% | Trail +0.8% / -0.4%`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V7: 10m SMART + DROP GUARD -1.5% | Cooldown 15m FIXED | TP +2.2% | SL -1.0% | Trail +0.8% / -0.4%`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
