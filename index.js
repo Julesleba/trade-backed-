@@ -19,15 +19,15 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS & CONSTANTS - V8 - 2x HARD SELL, NO SL, NO TRAIL + FLOOR $56
+// 1. STRATEGY DEFAULTS & CONSTANTS - V9 - 2x HARD SELL, NO SL, NO TRAIL + FLOOR $56 + CEILING $71 AUTO ONLY + MANUAL BUY
 // ==========================================
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT',
   TRADE_AMOUNT_USDT: 5.5,
   MIN_TRADE_USDT: 5.10,
-  // V8 - 2x HARD SELL, NO PULLBACK
+  // V9 - 2x HARD SELL, NO PULLBACK
   HARD_SELL_1_PERCENT: 0.008, // +0.8% - SELL IMMEDIATELY - MAIN SELL
-  HARD_SELL_2_PERCENT: 0.022, // +2.2% - SELL IMMEDIATELY - BACKUP (was Hard TP)
+  HARD_SELL_2_PERCENT: 0.022, // +2.2% - SELL IMMEDIATELY - BACKUP
   TAKE_PROFIT_PERCENT: 0.022, // +2.2% - kept for compat = HARD SELL 2
   // SL REMOVED - NO SL
   // TRAIL REMOVED - NO TRAIL_START, NO PULLBACK
@@ -40,8 +40,10 @@ const DEFAULTS = {
   TREND_MOMENTUM_MIN: 0.0002,
   // DROP GUARD -1.5% in 10m
   DROP_GUARD_PERCENT: 0.015,
-  // NEW: FLOOR GUARD - DO NOT BUY IF SOL <= $56
-  MIN_PRICE_FLOOR: 56.00, // if livePrice <= 56.00, DO NOT BUY
+  // FLOOR GUARD - DO NOT BUY IF SOL <= $56 - APPLIES TO AUTO + MANUAL
+  MIN_PRICE_FLOOR: 56.00,
+  // V9 NEW: CEILING GUARD - DO NOT AUTO-BUY IF SOL > $71 - MANUAL BUY BYPASSES THIS ONLY
+  MAX_AUTO_BUY_PRICE: 71.00, // if livePrice > 71.00, AUTO BUY BLOCKED, MANUAL BUY ALLOWED
   FEE_RATE_PER_SIDE: 0.001,
   MAX_CONSECUTIVE_LOSSES: 4,
   DAILY_LOSS_PERCENT_OF_AMOUNT: 0.08,
@@ -137,13 +139,13 @@ let state = {
   inPosition: false,
   entryPrice: null,
   highestPriceSinceEntry: null,
-  trailingActive: false, // V8: kept for compat, always false - NO TRAIL
-  takeProfitPrice: null, // V8: = HARD SELL 2
-  stopLossPrice: null, // V8: REMOVED - always null
-  trailStartPrice: null, // V8: REMOVED - replaced by hardSell1Price
-  trailingStopPrice: null, // V8: REMOVED - always null
-  hardSell1Price: null, // V8 NEW
-  hardSell2Price: null, // V8 NEW
+  trailingActive: false,
+  takeProfitPrice: null,
+  stopLossPrice: null,
+  trailStartPrice: null,
+  trailingStopPrice: null,
+  hardSell1Price: null,
+  hardSell2Price: null,
   purchasedQty: 0,
   tradesToday: 0,
   consecutiveLosses: 0,
@@ -207,7 +209,6 @@ async function initDatabase() {
         : [],
       adaptiveMode: 'SMART_10M',
       lastTradeOutcome: res.rows[0].data.lastTradeOutcome || null,
-      // V8: force old trail/SL to off on reload
       trailingActive: false,
       stopLossPrice: null,
       trailingStopPrice: null,
@@ -341,11 +342,11 @@ function getRollingAverage(prices) {
 }
 
 function getAdaptiveLabel() {
-  return '10m SMART + DROP GUARD + FLOOR $56';
+  return '10m SMART + DROP GUARD + FLOOR $56 + CEILING $71 AUTO ONLY';
 }
 
 // ==========================================
-// NEW RULE: FLOOR GUARD - DO NOT BUY IF SOL <= $56
+// FLOOR GUARD - DO NOT BUY IF SOL <= $56 - AUTO + MANUAL
 // ==========================================
 function getFloorGuard(livePrice) {
   const blocked = Number(livePrice) <= DEFAULTS.MIN_PRICE_FLOOR;
@@ -358,7 +359,20 @@ function getFloorGuard(livePrice) {
 }
 
 // ==========================================
-// DROP GUARD -1.5% in 10m
+// V9 NEW: CEILING GUARD - DO NOT AUTO-BUY IF SOL > $71 - MANUAL BUY BYPASSES
+// ==========================================
+function getCeilingGuard(livePrice) {
+  const blocked = Number(livePrice) > DEFAULTS.MAX_AUTO_BUY_PRICE;
+  return {
+    blocked,
+    ceiling: DEFAULTS.MAX_AUTO_BUY_PRICE,
+    priceNow: Number(livePrice),
+    reason: blocked ? `SOL $${Number(livePrice).toFixed(4)} > $${DEFAULTS.MAX_AUTO_BUY_PRICE.toFixed(2)} Ceiling - AUTO BUY BLOCKED, too high, waiting for price below $71 or use Manual Buy` : 'Ceiling Guard OK - Price at or below $71',
+  };
+}
+
+// ==========================================
+// DROP GUARD -1.5% in 10m - AUTO ONLY
 // ==========================================
 function getDropGuard(livePrice) {
   const history = state.priceHistory || [];
@@ -374,7 +388,6 @@ function getDropGuard(livePrice) {
   return { blocked, dropPct, price10mAgo, priceNow, reason: blocked ? 'Price dropped more than -1.5% in 10m' : 'Drop Guard OK' };
 }
 
-// V8: HARD SELL INFO - replaces getTrailingInfo()
 function getHardSellInfo() {
   if (!state.inPosition || !state.entryPrice || !state.purchasedQty) {
     return {
@@ -383,7 +396,6 @@ function getHardSellInfo() {
       trailingActive: false, trailingStopPrice: null,
       distanceToHardSell1Usdt: null, distanceToHardSell1Percent: null,
       hardSell1Text: 'No position', hardSell2Text: 'No position',
-      // compat for dashboard that still reads trailing fields
       trailStartPrice: null, trailStartProfitGross: null, trailStartProfitNet: null,
       trailingStopProfitGross: null, trailingStopProfitNet: null,
       trailStartText: 'NO TRAIL - 2x HARD SELL', trailStopText: 'NO TRAIL - 2x HARD SELL',
@@ -415,7 +427,6 @@ function getHardSellInfo() {
     trailStopText: 'NO TRAIL - NO PULLBACK',
   };
 }
-// Keep old name for dashboard compat
 function getTrailingInfo() { return getHardSellInfo(); }
 
 async function resetDailyStats(newDateStr) {
@@ -437,14 +448,14 @@ async function resetDailyStats(newDateStr) {
   state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt);
   state.adaptiveMode = 'SMART_10M';
   state.lastTradeOutcome = null;
-  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Trend: 10m SMART + DROP GUARD -1.5% + FLOOR $56 | Cooldown: 15m | 2x HARD SELL +0.8% / +2.2% | NO SL | NO TRAIL`);
+  addLog(`New trading day initialized (${newDateStr}). Daily counters reset. Total Amount: $${state.tradeAmountUsdt} | Auto Daily Loss Limit: $${state.maxDailyLossUsdt} | Trend: 10m SMART + DROP GUARD -1.5% + FLOOR $56 + CEILING $71 AUTO ONLY | Cooldown: 15m | 2x HARD SELL +0.8% / +2.2% | NO SL | NO TRAIL`);
   await saveStateToDb();
 }
 
 async function setReferencePrice(price) {
   state.referencePrice = price;
   state.buyTargetPrice = null;
-  addLog(`Reference price set to $${price.toFixed(4)} | No Dip - Buy on Smart Trend + Drop Guard + Floor $56 + Bounce`);
+  addLog(`Reference price set to $${price.toFixed(4)} | No Dip - Buy on Smart Trend + Drop Guard + Floor $56 + Ceiling $71 + Bounce`);
   await saveStateToDb();
 }
 
@@ -453,7 +464,7 @@ async function updateTrailingReference(livePrice) {
 }
 
 // ==========================================
-// V7: SMART 10m - 4 checks, all must pass
+// SMART 10m - 4 checks, all must pass - AUTO ONLY
 // ==========================================
 async function isUptrend(livePrice) {
   try {
@@ -496,7 +507,7 @@ async function isUptrend(livePrice) {
 }
 
 // ==========================================
-// 5b. LIVE PROFIT + REAL BALANCE HELPERS - V8 NO SL
+// 5b. LIVE PROFIT + REAL BALANCE HELPERS
 // ==========================================
 function calcLiveProfit() {
   const dailyClosed = Number(state.dailyPnlUsdt || 0);
@@ -549,7 +560,6 @@ function calcLiveProfit() {
   const dayLossCovered = dailyClosed >= 0 ? true : combinedWithDay >= 0;
   const needToCoverDayLoss = dayLossCovered ? 0 : Number(Math.abs(combinedWithDay).toFixed(4));
   const priceToCoverDayLoss = dayLossCovered ? null : Number((entry + ((fees - dailyClosed) / qty)).toFixed(4));
-  // V8: NO SL - distance is to HARD SELL 1
   const hs1 = Number(state.hardSell1Price || 0);
   const distanceToSlUsdt = null;
   const distanceToSlPercent = null;
@@ -660,7 +670,7 @@ async function getUsdtAvailableBalance() {
   return assetInfo ? parseFloat(assetInfo.free) : 0;
 }
 
-async function executeMarketBuy(currentPrice) {
+async function executeMarketBuy(currentPrice, source = 'AUTO') {
   const dashboardAmount = Number(state.tradeAmountUsdt || DEFAULTS.TRADE_AMOUNT_USDT);
   const freeUsdt = await getUsdtAvailableBalance();
   const amountUsdt = Number(Math.min(dashboardAmount, freeUsdt * 0.99).toFixed(2));
@@ -668,7 +678,11 @@ async function executeMarketBuy(currentPrice) {
     throw new Error(`Trade amount $${amountUsdt.toFixed(2)} < minimum $${DEFAULTS.MIN_TRADE_USDT}. Increase Total Amount in dashboard or top up USDT. Free: $${freeUsdt.toFixed(2)} | Dashboard: $${dashboardAmount.toFixed(2)}`);
   }
 
-  addLog(`Bounce + DROP GUARD OK + FLOOR OK + SMART 10m UPTREND confirmed - No Dip! Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
+  if (source === 'MANUAL') {
+    addLog(`MANUAL BUY pressed - Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)}) | BYPASSED: Ceiling $71, Drop Guard, Smart 10m, Cooldown, Bounce | STILL RESPECTED: Floor $56`);
+  } else {
+    addLog(`Bounce + DROP GUARD OK + FLOOR OK + CEILING OK + SMART 10m UPTREND confirmed - No Dip! Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)})...`);
+  }
 
   const solBalBefore = await getSolAvailableBalance();
 
@@ -694,7 +708,6 @@ async function executeMarketBuy(currentPrice) {
   state.highestPriceSinceEntry = state.entryPrice;
   state.trailingActive = false;
   state.purchasedQty = sellableQty;
-  // V8: 2x HARD SELL
   state.hardSell1Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_1_PERCENT)).toFixed(4));
   state.hardSell2Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4));
   state.takeProfitPrice = state.hardSell2Price;
@@ -702,7 +715,7 @@ async function executeMarketBuy(currentPrice) {
   state.trailStartPrice = null;
   state.trailingStopPrice = null;
 
-  addLog(`BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | HARD SELL 1: $${state.hardSell1Price} (+0.8%) | HARD SELL 2: $${state.hardSell2Price} (+2.2%) | NO SL | NO TRAIL | Trend: 10m SMART + DROP GUARD + FLOOR $56 OK | Cooldown after sell: 15m`);
+  addLog(`${source === 'MANUAL' ? 'MANUAL ' : ''}BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | HARD SELL 1: $${state.hardSell1Price} (+0.8%) | HARD SELL 2: $${state.hardSell2Price} (+2.2%) | NO SL | NO TRAIL | Cooldown after sell: 15m`);
   await saveStateToDb();
 }
 
@@ -753,12 +766,12 @@ async function executeMarketSell(currentPrice, reason) {
   state.referencePrice = actualExitPrice;
   state.buyTargetPrice = null;
   state.cooldownUntil = Date.now() + DEFAULTS.COOLDOWN_MINUTES * 60 * 1000;
-  addLog(`Cooldown WATCH active for 15m - FIXED. Reference kept at $${state.referencePrice} | Trend stays 10m SMART + DROP GUARD + FLOOR $56`);
+  addLog(`Cooldown WATCH active for 15m - FIXED. Reference kept at $${state.referencePrice} | Trend stays 10m SMART + DROP GUARD + FLOOR $56 + CEILING $71 AUTO ONLY`);
   await saveStateToDb();
 }
 
 // ==========================================
-// 7. MAIN TRADING ENGINE LOOP - V8
+// 7. MAIN TRADING ENGINE LOOP - V9
 // ==========================================
 async function runTradingCycle() {
   if (!state.isRunning) return;
@@ -777,7 +790,6 @@ async function runTradingCycle() {
       if (state.highestPriceSinceEntry === null || livePrice > state.highestPriceSinceEntry) {
         state.highestPriceSinceEntry = livePrice;
       }
-      // Re-calc in case of reload
       if (!state.hardSell1Price) state.hardSell1Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_1_PERCENT)).toFixed(4));
       if (!state.hardSell2Price) state.hardSell2Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4));
       state.takeProfitPrice = state.hardSell2Price;
@@ -802,7 +814,7 @@ async function runTradingCycle() {
         state.referencePrice = livePrice;
       }
       const minsLeft = Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 60000));
-      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Reference $${state.referencePrice.toFixed(4)} | ${minsLeft}m left - watching, not buying | Trend: 10m SMART + DROP GUARD + FLOOR $56`);
+      addLog(`COOLDOWN WATCHING 15m FIXED | Price $${livePrice.toFixed(4)} | Reference $${state.referencePrice.toFixed(4)} | ${minsLeft}m left - watching, not buying | Trend: 10m SMART + DROP GUARD + FLOOR $56 + CEILING $71 AUTO ONLY`);
       await saveStateToDb();
       return;
     }
@@ -815,7 +827,7 @@ async function runTradingCycle() {
 
     await updateTrailingReference(livePrice);
 
-    // --- NEW: FLOOR GUARD - CHECK FIRST ---
+    // --- FLOOR GUARD - CHECK FIRST - AUTO + MANUAL ---
     const floorGuard = getFloorGuard(livePrice);
     if (floorGuard.blocked) {
       addLog(`⛔ FLOOR GUARD BLOCKED | SOL $${livePrice.toFixed(4)} <= $${DEFAULTS.MIN_PRICE_FLOOR.toFixed(2)} Floor - DO NOT BUY, too low, waiting for price above $56`);
@@ -823,7 +835,15 @@ async function runTradingCycle() {
       return;
     }
 
-    // --- DROP GUARD ---
+    // --- V9 NEW: CEILING GUARD - AUTO ONLY ---
+    const ceilingGuard = getCeilingGuard(livePrice);
+    if (ceilingGuard.blocked) {
+      addLog(`⛔ CEILING GUARD BLOCKED | SOL $${livePrice.toFixed(4)} > $${DEFAULTS.MAX_AUTO_BUY_PRICE.toFixed(2)} Ceiling - AUTO BUY BLOCKED, too high, waiting for price below $71 or use MANUAL BUY`);
+      await saveStateToDb();
+      return;
+    }
+
+    // --- DROP GUARD - AUTO ONLY ---
     const dropGuard = getDropGuard(livePrice);
     if (dropGuard.blocked) {
       addLog(`⛔ DROP GUARD BLOCKED | Price dropped ${dropGuard.dropPct}% in 10m | 10m ago $${dropGuard.price10mAgo.toFixed(4)} -> Now $${dropGuard.priceNow.toFixed(4)} | More than -1.5% - DO NOT BUY even if Smart 10m says buy`);
@@ -838,7 +858,7 @@ async function runTradingCycle() {
         await saveStateToDb();
         return;
       }
-      await executeMarketBuy(livePrice);
+      await executeMarketBuy(livePrice, 'AUTO');
     } else {
       await saveStateToDb();
     }
@@ -865,7 +885,7 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL/USDT Spot Bot Backend - V8 - 2x HARD SELL + FLOOR $56',
+    service: 'SOL/USDT Spot Bot Backend - V9 - 2x HARD SELL + FLOOR $56 + CEILING $71 AUTO ONLY + MANUAL BUY',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
@@ -888,7 +908,8 @@ app.get('/', (req, res) => {
     lastTradeOutcome: state.lastTradeOutcome,
     dropGuard: getDropGuard(state.lastPrice || 0),
     floorGuard: getFloorGuard(state.lastPrice || 0),
-    configSummary: 'V8: 10m SMART + DROP GUARD -1.5% + FLOOR $56 | Cooldown 15m FIXED | HARD SELL 1 +0.8% | HARD SELL 2 +2.2% | NO SL | NO TRAIL | NO PULLBACK',
+    ceilingGuard: getCeilingGuard(state.lastPrice || 0),
+    configSummary: 'V9: 10m SMART + DROP GUARD -1.5% + FLOOR $56 + CEILING $71 AUTO ONLY | Cooldown 15m FIXED | HARD SELL 1 +0.8% | HARD SELL 2 +2.2% | NO SL | NO TRAIL | MANUAL BUY bypasses Ceiling/Drop/Smart/Cooldown/Bounce but NOT Floor $56',
     statsToday: {
       trades: state.tradesToday,
       wins: state.winsToday, losses: state.lossesToday,
@@ -907,6 +928,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
     const trailing = getHardSellInfo();
     const dropGuard = getDropGuard(state.lastPrice || 0);
     const floorGuard = getFloorGuard(state.lastPrice || 0);
+    const ceilingGuard = getCeilingGuard(state.lastPrice || 0);
     res.json({
       network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
       status: state.isRunning ? 'RUNNING' : 'PAUSED',
@@ -935,7 +957,9 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         dropGuardPercent: DEFAULTS.DROP_GUARD_PERCENT,
         dropGuardThreshold: '-1.5% in 10m',
         minPriceFloor: DEFAULTS.MIN_PRICE_FLOOR,
-        floorGuard: 'DO NOT BUY if SOL <= $56.00',
+        floorGuard: 'DO NOT BUY if SOL <= $56.00 - AUTO + MANUAL',
+        maxAutoBuyPrice: DEFAULTS.MAX_AUTO_BUY_PRICE,
+        ceilingGuard: 'DO NOT AUTO-BUY if SOL > $71.00 - MANUAL BUY BYPASSES',
       },
       market: {
         dateWAT: state.currentDate, lastPrice: state.lastPrice,
@@ -945,6 +969,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         cooldownUntil: state.cooldownUntil,
         dropGuard,
         floorGuard,
+        ceilingGuard,
         price10mAgo: dropGuard.price10mAgo,
         dropPct10m: dropGuard.dropPct,
       },
@@ -962,6 +987,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
       hardSellInfo: trailing,
       dropGuard,
       floorGuard,
+      ceilingGuard,
       accountBalance,
       statsToday: {
         trades: state.tradesToday,
@@ -1025,6 +1051,33 @@ app.post('/api/admin/reset-anchor', requireAdminAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// V9 NEW: MANUAL BUY - bypasses Ceiling $71, Drop Guard, Smart 10m, Cooldown, Bounce - STILL respects Floor $56
+app.post('/api/admin/manual-buy', requireAdminAuth, async (req, res) => {
+  try {
+    if (state.inPosition) return res.status(400).json({ error: 'Already in position - sell first or Panic Sell first.' });
+    const price = await fetchLivePrice();
+    state.lastPrice = price;
+    // Floor still applies to Manual Buy - your lock
+    const floorGuard = getFloorGuard(price);
+    if (floorGuard.blocked) {
+      addLog(`⛔ MANUAL BUY BLOCKED by FLOOR | SOL $${price.toFixed(4)} <= $56.00 Floor - Manual Buy also blocked`);
+      await saveStateToDb();
+      return res.status(400).json({ error: `Manual Buy blocked: SOL $${price.toFixed(4)} <= $56.00 Floor. Floor applies to Manual Buy too.` });
+    }
+    // Note: Manual Buy intentionally bypasses: Ceiling $71, Drop Guard, Smart 10m, Cooldown, Bounce, consecutive losses / daily loss limits are NOT bypassed? We bypass cooldown only - daily loss still protects account
+    // If daily loss limit already hit, still block manual to protect account
+    if (state.dailyPnlUsdt <= -Math.abs(Number(state.maxDailyLossUsdt))) {
+      return res.status(400).json({ error: 'Daily loss limit hit - Manual Buy blocked for today.' });
+    }
+    await executeMarketBuy(price, 'MANUAL');
+    res.json({ message: 'Manual Buy executed', entryPrice: state.entryPrice, hardSell1Price: state.hardSell1Price, hardSell2Price: state.hardSell2Price, qty: state.purchasedQty });
+  } catch (err) {
+    addLog(`MANUAL BUY ERROR: ${err.message}`);
+    await saveStateToDb();
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/admin/panic-sell', requireAdminAuth, async (req, res) => {
   try {
     if (!state.inPosition) return res.status(400).json({ error: 'No open position to close.' });
@@ -1042,7 +1095,7 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V8: 10m SMART + DROP GUARD -1.5% + FLOOR $56 | Cooldown 15m FIXED | HARD SELL 1 +0.8% | HARD SELL 2 +2.2% | NO SL | NO TRAIL`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V9: 10m SMART + DROP GUARD -1.5% + FLOOR $56 + CEILING $71 AUTO ONLY + MANUAL BUY | Cooldown 15m FIXED | HARD SELL 1 +0.8% | HARD SELL 2 +2.2% | NO SL | NO TRAIL`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
