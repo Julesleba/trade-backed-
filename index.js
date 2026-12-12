@@ -3,6 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import pg from 'pg';
+import WebSocket from 'ws';
 
 dotenv.config();
 
@@ -19,23 +20,26 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS - V11 - DIP BUY -0.5% + DROP GUARD -1.5% + FLOOR $56 + CEILING $71 + NOTIONAL FIX + NO SL + NO TRAIL
+// 1. STRATEGY DEFAULTS - V12
+// SOL V11 UNCHANGED + DERIV R_100 NEW
+// SOL: DIP -0.5% + DROP -1.5% + FLOOR $56 + CEILING $71 + SELL +0.8% + NO SL + NO TRAIL
+// DERIV: R_100 Up/Down 5 ticks + DIP BOUNCE -0.5% / +0.5% + STAKE $0.35 FIXED + 1 AT A TIME
 // ==========================================
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT',
   TRADE_AMOUNT_USDT: 5.5,
   MIN_TRADE_USDT: 5.10,
-  DIP_BUY_PERCENT: 0.005, // -0.5% from last sell price - BUY HERE
-  HARD_SELL_1_PERCENT: 0.008, // +0.8% - SELL IMMEDIATELY - MAIN SELL
-  HARD_SELL_2_PERCENT: 0.022, // +2.2% - kept for display only
+  DIP_BUY_PERCENT: 0.005,
+  HARD_SELL_1_PERCENT: 0.008,
+  HARD_SELL_2_PERCENT: 0.022,
   TAKE_PROFIT_PERCENT: 0.022,
-  REQUIRE_BOUNCE_TICK: false, // OFF - DIP BUY does not need bounce
+  REQUIRE_BOUNCE_TICK: false,
   PRICE_WINDOW_SIZE: 20,
   PRICE_WINDOW_10M: 20,
   TREND_MIN_EDGE_PERCENT: 0.0005,
   TREND_MAX_EXTEND_PERCENT: 0.008,
   TREND_MOMENTUM_MIN: 0.0002,
-  DROP_GUARD_PERCENT: 0.015, // -1.5% in 10m - BACK
+  DROP_GUARD_PERCENT: 0.015,
   MIN_PRICE_FLOOR: 56.00,
   MAX_AUTO_BUY_PRICE: 71.00,
   FEE_RATE_PER_SIDE: 0.001,
@@ -45,10 +49,23 @@ const DEFAULTS = {
   COOLDOWN_MINUTES: 15,
   POLL_INTERVAL_MS: 30 * 1000,
   TIMEZONE: 'Africa/Lagos',
+  DERIV_SYMBOL: 'R_100',
+  DERIV_STAKE: Number(process.env.DERIV_STAKE || 0.35),
+  DERIV_DIP_PERCENT: 0.005,
+  DERIV_DURATION: 5,
+  DERIV_DURATION_UNIT: 't',
+  DERIV_MAX_CONSEC_LOSSES: 3,
+  DERIV_DAILY_LOSS: 3.50,
+  DERIV_COOLDOWN_MINUTES: 15,
 };
 
+const DERIV_TOKEN = process.env.DERIV_TOKEN || '';
+const DERIV_MODE = (process.env.DERIV_MODE || 'demo').toLowerCase();
+const DERIV_APP_ID = process.env.DERIV_APP_ID || '1089';
+const DERIV_WS_URL = `wss://ws.derivws.com/websockets/v3?app_id=${DERIV_APP_ID}`;
+
 // ==========================================
-// 2. NEON DB & BINANCE SPOT CONFIG
+// 2. NEON DB & BINANCE SPOT CONFIG - UNCHANGED FROM V11
 // ==========================================
 if (!process.env.DATABASE_URL) {
   console.error('Missing DATABASE_URL in environment variables.');
@@ -120,7 +137,7 @@ async function binanceSignedRequest(method, path, params = {}) {
 }
 
 // ==========================================
-// 3. BOT STATE
+// 3. BOT STATE - SOL UNCHANGED + DERIV NEW
 // ==========================================
 let state = {
   isRunning: true,
@@ -154,12 +171,38 @@ let state = {
   lastTradeOutcome: null,
 };
 
+let deriv = {
+  isRunning: true,
+  enabled: !!DERIV_TOKEN,
+  connected: false,
+  loginid: null,
+  balance: 0,
+  currency: 'USD',
+  lastPrice: null,
+  priceHistory: [],
+  referencePrice: null,
+  inTrade: false,
+  currentContractId: null,
+  currentType: null,
+  currentStake: DEFAULTS.DERIV_STAKE,
+  tradesToday: 0,
+  winsToday: 0,
+  lossesToday: 0,
+  consecutiveLosses: 0,
+  dailyPnl: 0,
+  currentDate: '',
+  cooldownUntil: null,
+  lastResult: null,
+  lastTickAt: null,
+  lastSignal: null,
+};
+
 function calcDailyLossFromAmount(amountUsdt) {
   return Number((amountUsdt * DEFAULTS.DAILY_LOSS_PERCENT_OF_AMOUNT).toFixed(2));
 }
 
 // ==========================================
-// 4. DATABASE INITIALIZATION & PERSISTENCE
+// 4. DATABASE - V11 TABLES + 2 NEW DERIV TABLES
 // ==========================================
 async function initDatabase() {
   await db.query(`
@@ -190,6 +233,30 @@ async function initDatabase() {
       created_at TIMESTAMPTZ DEFAULT NOW()
     );
   `);
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS deriv_state (
+      id INTEGER PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS deriv_trades (
+      id SERIAL PRIMARY KEY,
+      trade_number INTEGER,
+      trade_date TEXT,
+      symbol TEXT,
+      type TEXT,
+      stake DOUBLE PRECISION,
+      entry_price DOUBLE PRECISION,
+      exit_price DOUBLE PRECISION,
+      pnl DOUBLE PRECISION,
+      outcome TEXT,
+      contract_id TEXT,
+      closed_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+
   const res = await db.query('SELECT data FROM bot_state WHERE id = 1');
   if (res.rows.length > 0 && res.rows[0].data) {
     state = {
@@ -215,6 +282,20 @@ async function initDatabase() {
     state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt);
     await saveStateToDb();
   }
+
+  const dr = await db.query('SELECT data FROM deriv_state WHERE id = 1');
+  if (dr.rows.length > 0 && dr.rows[0].data) {
+    deriv = {
+      ...deriv,
+      ...dr.rows[0].data,
+      priceHistory: [],
+      inTrade: false,
+      currentContractId: null,
+      connected: false,
+    };
+  } else {
+    await saveDerivToDb();
+  }
 }
 
 async function saveStateToDb() {
@@ -226,6 +307,19 @@ async function saveStateToDb() {
     );
   } catch (err) {
     console.error('Failed saving state to Neon DB:', err.message);
+  }
+}
+
+async function saveDerivToDb() {
+  try {
+    const copy = { ...deriv, priceHistory: [] };
+    await db.query(
+      `INSERT INTO deriv_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();`,
+      [JSON.stringify(copy)]
+    );
+  } catch (err) {
+    console.error('Failed saving Deriv state:', err.message);
   }
 }
 
@@ -242,11 +336,34 @@ async function insertTradeToDb(record) {
   }
 }
 
+async function insertDerivTrade(record) {
+  try {
+    await db.query(
+      `INSERT INTO deriv_trades
+        (trade_number, trade_date, symbol, type, stake, entry_price, exit_price, pnl, outcome, contract_id, closed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);`,
+      [record.tradeNumber, record.date, record.symbol, record.type, record.stake, record.entryPrice, record.exitPrice, record.pnl, record.outcome, record.contractId, record.closedAt]
+    );
+  } catch (err) {
+    console.error('Failed inserting Deriv trade:', err.message);
+  }
+}
+
 async function getRecentTradesFromDb(limit = 50) {
   const res = await db.query(
     `SELECT id, trade_number AS "tradeNumber", trade_date AS "date", entry_price AS "entryPrice",
       exit_price AS "exitPrice", qty, pnl_usdt AS "pnlUsdt", outcome, reason, closed_at AS "closedAt"
      FROM trade_journal ORDER BY id DESC LIMIT $1;`,
+    [limit]
+  );
+  return res.rows;
+}
+
+async function getRecentDerivTrades(limit = 50) {
+  const res = await db.query(
+    `SELECT id, trade_number AS "tradeNumber", trade_date AS "date", symbol, type, stake,
+      entry_price AS "entryPrice", exit_price AS "exitPrice", pnl, outcome, contract_id AS "contractId", closed_at AS "closedAt"
+     FROM deriv_trades ORDER BY id DESC LIMIT $1;`,
     [limit]
   );
   return res.rows;
@@ -311,7 +428,7 @@ async function getWeeklyReport() {
 }
 
 // ==========================================
-// 5. HELPER FUNCTIONS
+// 5. HELPERS - V11 UNCHANGED
 // ==========================================
 function addLog(message) {
   const timestamp = new Date().toLocaleString('en-GB', { timeZone: DEFAULTS.TIMEZONE });
@@ -320,6 +437,10 @@ function addLog(message) {
   state.logs.unshift(entry);
   if (state.logs.length > 100) state.logs.pop();
   db.query('INSERT INTO bot_logs (message) VALUES ($1)', [entry]).catch(() => {});
+}
+
+function addDerivLog(message) {
+  addLog(`[DERIV R_100] ${message}`);
 }
 
 function getLagosTimeInfo() {
@@ -437,6 +558,19 @@ async function resetDailyStats(newDateStr) {
   await saveStateToDb();
 }
 
+async function resetDerivDaily(newDateStr) {
+  deriv.currentDate = newDateStr;
+  deriv.tradesToday = 0;
+  deriv.winsToday = 0;
+  deriv.lossesToday = 0;
+  deriv.consecutiveLosses = 0;
+  deriv.dailyPnl = 0;
+  deriv.cooldownUntil = null;
+  deriv.referencePrice = null;
+  addDerivLog(`New day (${newDateStr}). Deriv reset. Stake: $${DEFAULTS.DERIV_STAKE} Daily Loss Limit: -$${DEFAULTS.DERIV_DAILY_LOSS}`);
+  await saveDerivToDb();
+}
+
 async function setReferencePrice(price) {
   state.referencePrice = price;
   state.buyTargetPrice = Number((price * (1 - DEFAULTS.DIP_BUY_PERCENT)).toFixed(4));
@@ -453,7 +587,7 @@ async function isUptrend(livePrice) {
 }
 
 // ==========================================
-// 5b. LIVE PROFIT + REAL BALANCE HELPERS
+// 5b. LIVE PROFIT + BALANCE - V11 UNCHANGED
 // ==========================================
 function calcLiveProfit() {
   const dailyClosed = Number(state.dailyPnlUsdt || 0);
@@ -593,7 +727,7 @@ async function getRealAccountBalance() {
 }
 
 // ==========================================
-// 6. BINANCE EXCHANGE FUNCTIONS
+// 6. BINANCE EXCHANGE - V11 UNCHANGED
 // ==========================================
 async function fetchLivePrice() {
   const data = await binancePublicRequest('/v3/ticker/price', { symbol: DEFAULTS.SYMBOL });
@@ -621,32 +755,26 @@ async function executeMarketBuy(currentPrice, source = 'AUTO') {
   if (amountUsdt < DEFAULTS.MIN_TRADE_USDT) {
     throw new Error(`Trade amount $${amountUsdt.toFixed(2)} < minimum $${DEFAULTS.MIN_TRADE_USDT}. Increase Total Amount in dashboard or top up USDT. Free: $${freeUsdt.toFixed(2)} | Dashboard: $${dashboardAmount.toFixed(2)}`);
   }
-
   if (source === 'MANUAL') {
     addLog(`MANUAL BUY pressed - Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)}) | BYPASSED: Ceiling $71, Drop Guard, Dip, Cooldown | STILL RESPECTED: Floor $56`);
   } else {
     addLog(`DIP -0.5% + DROP GUARD OK + FLOOR OK + CEILING OK - Buying $${amountUsdt.toFixed(2)} of ${DEFAULTS.SYMBOL} @ ~$${currentPrice.toFixed(4)} (Dashboard: $${dashboardAmount.toFixed(2)} | Free USDT: $${freeUsdt.toFixed(2)}) | Last Sell: $${state.referencePrice} | Dip Target: $${state.buyTargetPrice}...`);
   }
-
   const solBalBefore = await getSolAvailableBalance();
-
   const order = await binanceSignedRequest('POST', '/v3/order', {
     symbol: DEFAULTS.SYMBOL,
     side: 'BUY',
     type: 'MARKET',
     quoteOrderQty: amountUsdt.toFixed(2),
   });
-
   await new Promise((r) => setTimeout(r, 2000));
   const solBalAfter = await getSolAvailableBalance();
   const sellableQty = Math.floor((solBalAfter - solBalBefore) * 1000) / 1000;
   if (sellableQty <= 0) throw new Error('Buy settled with 0 sellable SOL quantity (check minimum precision/balance).');
-
   let actualEntryPrice = currentPrice;
   const execQty = parseFloat(order.executedQty || '0');
   const cumQuote = parseFloat(order.cummulativeQuoteQty || '0');
   if (execQty > 0 && cumQuote > 0) actualEntryPrice = cumQuote / execQty;
-
   state.inPosition = true;
   state.entryPrice = Number(actualEntryPrice.toFixed(4));
   state.highestPriceSinceEntry = state.entryPrice;
@@ -658,14 +786,10 @@ async function executeMarketBuy(currentPrice, source = 'AUTO') {
   state.stopLossPrice = null;
   state.trailStartPrice = null;
   state.trailingStopPrice = null;
-
   addLog(`${source === 'MANUAL' ? 'MANUAL ' : ''}BOUGHT ${sellableQty} SOL @ ACTUAL $${state.entryPrice.toFixed(4)} (ticker was $${currentPrice.toFixed(4)}) | HARD SELL 1: $${state.hardSell1Price} (+0.8%) | HARD SELL 2: $${state.hardSell2Price} (+2.2%) | NO SL | NO TRAIL | Cooldown after sell: 15m`);
   await saveStateToDb();
 }
 
-// ==========================================
-// V11 FIX: executeMarketSell - FULL BALANCE + NOTIONAL AUTO-CLEAR
-// ==========================================
 async function clearStuckPosition(currentPrice, reasonSuffix) {
   const entryRef = state.entryPrice || currentPrice;
   const qty = Number(state.purchasedQty || 0);
@@ -688,9 +812,7 @@ async function clearStuckPosition(currentPrice, reasonSuffix) {
 async function executeMarketSell(currentPrice, reason) {
   addLog(`Closing position (${reason}) at ~$${currentPrice.toFixed(4)}...`);
   const solBal = await getSolAvailableBalance();
-  // V11 FIX: Sell FULL balance, not just purchasedQty - fixes dust / rounding stuck
   const qtyToSell = Math.floor(solBal * 1000) / 1000;
-
   if (qtyToSell <= 0) {
     addLog('Warning: No SOL balance found to sell. Resetting position state.');
     state.inPosition = false; state.entryPrice = null; state.highestPriceSinceEntry = null;
@@ -698,16 +820,13 @@ async function executeMarketSell(currentPrice, reason) {
     await saveStateToDb();
     return;
   }
-
-  // V11 FIX: Check NOTIONAL before sending to Binance
   const notional = qtyToSell * currentPrice;
   if (notional < 5.10) {
-    addLog(`⚠️ NOTIONAL TOO SMALL: ${qtyToSell} SOL x $${currentPrice.toFixed(4)} = $${notional.toFixed(2)} < $5.10 min. Binance will reject. Auto-clearing dust position instead of staying stuck.`);
+    addLog(`NOTIONAL TOO SMALL: ${qtyToSell} SOL x $${currentPrice.toFixed(4)} = $${notional.toFixed(2)} < $5.10 min. Binance will reject. Auto-clearing dust position instead of staying stuck.`);
     await clearStuckPosition(currentPrice, reason + ' + DUST_CLEARED_NOTIONAL');
     addLog(`DUST CLEARED: Position cleared without Binance order because value $${notional.toFixed(2)} < $5.10. Bot is now FREE. Next DIP BUY: $${state.buyTargetPrice}`);
     return;
   }
-
   try {
     const order = await binanceSignedRequest('POST', '/v3/order', {
       symbol: DEFAULTS.SYMBOL, side: 'SELL', type: 'MARKET', quantity: qtyToSell.toString(),
@@ -738,9 +857,8 @@ async function executeMarketSell(currentPrice, reason) {
     addLog(`Cooldown WATCH active for 15m - FIXED. Reference = Last Sell $${state.referencePrice} | Next DIP BUY target: $${state.buyTargetPrice} (-0.5%)`);
     await saveStateToDb();
   } catch (err) {
-    // V11 FIX: If Binance still says NOTIONAL / Filter / LOT_SIZE, don't stay stuck - clear it
     if (err.message.includes('NOTIONAL') || err.message.includes('Filter failure') || err.message.includes('LOT_SIZE') || err.message.includes('MIN_NOTIONAL')) {
-      addLog(`⚠️ Binance rejected sell (${err.message}). Auto-clearing stuck position so bot can continue.`);
+      addLog(`Binance rejected sell (${err.message}). Auto-clearing stuck position so bot can continue.`);
       await clearStuckPosition(currentPrice, reason + ' + AUTO_CLEARED_FILTER');
       return;
     }
@@ -749,20 +867,223 @@ async function executeMarketSell(currentPrice, reason) {
 }
 
 // ==========================================
-// 7. MAIN TRADING ENGINE LOOP - V11 DIP + DROP GUARD + NOTIONAL FIX
+// 6b. DERIV ENGINE - V12 NEW - R_100 UP/DOWN 5 TICKS
+// ==========================================
+let derivWs = null;
+let derivReqId = 1;
+let derivPending = new Map();
+let derivReconnectTimer = null;
+
+function derivSend(obj) {
+  return new Promise((resolve, reject) => {
+    if (!derivWs || derivWs.readyState !== 1) return reject(new Error('Deriv WS not connected'));
+    const id = ++derivReqId;
+    obj.req_id = id;
+    derivPending.set(id, { resolve, reject, at: Date.now() });
+    derivWs.send(JSON.stringify(obj));
+    setTimeout(() => {
+      if (derivPending.has(id)) {
+        derivPending.delete(id);
+        reject(new Error('Deriv timeout req ' + id));
+      }
+    }, 15000);
+  });
+}
+
+function connectDeriv() {
+  if (!DERIV_TOKEN) {
+    addDerivLog('No DERIV_TOKEN - Deriv disabled. Add DERIV_TOKEN in Render Env.');
+    return;
+  }
+  if (derivWs && (derivWs.readyState === 0 || derivWs.readyState === 1)) return;
+  try {
+    derivWs = new WebSocket(DERIV_WS_URL);
+  } catch (e) {
+    addDerivLog('WS fail: ' + e.message);
+    scheduleDerivReconnect();
+    return;
+  }
+  derivWs.onopen = async () => {
+    try {
+      const auth = await derivSend({ authorize: DERIV_TOKEN });
+      if (auth.error) throw new Error(auth.error.message);
+      deriv.loginid = auth.authorize?.loginid || null;
+      deriv.currency = auth.authorize?.currency || 'USD';
+      deriv.connected = true;
+      const isDemoLogin = deriv.loginid ? (deriv.loginid.startsWith('VRTC') || deriv.loginid.startsWith('VRW')) : false;
+      addDerivLog(`Connected. Login: ${deriv.loginid} | Mode env: ${DERIV_MODE.toUpperCase()} | Token account is ${isDemoLogin ? 'DEMO' : 'REAL'}. ${(DERIV_MODE === 'demo') !== isDemoLogin ? 'MODE MISMATCH - create token while on ' + DERIV_MODE + ' account, or change DERIV_MODE to match.' : 'Mode matches.'}`);
+      await derivSend({ balance: 1, subscribe: 1 });
+      await derivSend({ ticks: DEFAULTS.DERIV_SYMBOL, subscribe: 1 });
+      await saveDerivToDb();
+    } catch (e) {
+      addDerivLog('Auth fail: ' + e.message);
+    }
+  };
+  derivWs.onmessage = async (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.req_id && derivPending.has(msg.req_id)) {
+      const p = derivPending.get(msg.req_id);
+      derivPending.delete(msg.req_id);
+      p.resolve(msg);
+    }
+    if (msg.msg_type === 'balance' && msg.balance) {
+      deriv.balance = Number(msg.balance.balance || 0);
+      deriv.currency = msg.balance.currency || deriv.currency;
+    }
+    if (msg.msg_type === 'tick' && msg.tick) {
+      await onDerivTick(Number(msg.tick.quote));
+    }
+    if (msg.msg_type === 'proposal_open_contract' && msg.proposal_open_contract) {
+      await onDerivContractUpdate(msg.proposal_open_contract);
+    }
+  };
+  derivWs.onclose = () => {
+    deriv.connected = false;
+    addDerivLog('Disconnected - reconnecting in 5s');
+    scheduleDerivReconnect();
+  };
+  derivWs.onerror = () => {
+    try { derivWs.close(); } catch {}
+  };
+}
+
+function scheduleDerivReconnect() {
+  if (derivReconnectTimer) return;
+  derivReconnectTimer = setTimeout(() => {
+    derivReconnectTimer = null;
+    connectDeriv();
+  }, 5000);
+}
+
+async function onDerivTick(price) {
+  if (!Number.isFinite(price) || price <= 0) return;
+  deriv.lastPrice = price;
+  deriv.lastTickAt = Date.now();
+  deriv.priceHistory.push(price);
+  if (deriv.priceHistory.length > 200) deriv.priceHistory.shift();
+  const { dateStr } = getLagosTimeInfo();
+  if (deriv.currentDate !== dateStr) await resetDerivDaily(dateStr);
+  if (!deriv.enabled || !deriv.isRunning || !state.isRunning) return;
+  if (deriv.inTrade) return;
+  if (deriv.cooldownUntil && Date.now() < deriv.cooldownUntil) return;
+  if (deriv.dailyPnl <= -Math.abs(DEFAULTS.DERIV_DAILY_LOSS)) return;
+  if (deriv.consecutiveLosses >= DEFAULTS.DERIV_MAX_CONSEC_LOSSES) return;
+  if (!deriv.referencePrice) {
+    deriv.referencePrice = price;
+    deriv.lastSignal = `Ref set $${price}`;
+    await saveDerivToDb();
+    return;
+  }
+  const ref = deriv.referencePrice;
+  const dipTarget = ref * (1 - DEFAULTS.DERIV_DIP_PERCENT);
+  const riseTarget = ref * (1 + DEFAULTS.DERIV_DIP_PERCENT);
+  if (price <= dipTarget) {
+    deriv.lastSignal = `DIP -0.5% Ref $${ref} Now $${price} -> BUY UP`;
+    await derivPlaceTrade('CALL', price);
+  } else if (price >= riseTarget) {
+    deriv.lastSignal = `RISE +0.5% Ref $${ref} Now $${price} -> BUY DOWN`;
+    await derivPlaceTrade('PUT', price);
+  }
+}
+
+async function derivPlaceTrade(contractType, tickPrice) {
+  if (deriv.inTrade) return;
+  deriv.inTrade = true;
+  deriv.currentType = contractType;
+  await saveDerivToDb();
+  try {
+    addDerivLog(`${contractType === 'CALL' ? 'BUY UP (CALL)' : 'BUY DOWN (PUT)'} | Stake $${DEFAULTS.DERIV_STAKE} | R_100 @ ${tickPrice} | Ref $${deriv.referencePrice} | 5 ticks`);
+    const prop = await derivSend({
+      proposal: 1,
+      amount: DEFAULTS.DERIV_STAKE,
+      basis: 'stake',
+      contract_type: contractType,
+      currency: deriv.currency || 'USD',
+      duration: DEFAULTS.DERIV_DURATION,
+      duration_unit: DEFAULTS.DERIV_DURATION_UNIT,
+      symbol: DEFAULTS.DERIV_SYMBOL,
+    });
+    if (prop.error) throw new Error(prop.error.message);
+    const proposalId = prop.proposal?.id;
+    const ask = prop.proposal?.ask_price;
+    if (!proposalId) throw new Error('No proposal id');
+    const buy = await derivSend({ buy: proposalId, price: ask });
+    if (buy.error) throw new Error(buy.error.message);
+    const contractId = buy.buy?.contract_id;
+    deriv.currentContractId = contractId;
+    addDerivLog(`Bought ${contractType} Contract ${contractId} | Entry ~${tickPrice} | Waiting 5 ticks...`);
+    await derivSend({ proposal_open_contract: 1, contract_id: contractId, subscribe: 1 });
+    await saveDerivToDb();
+  } catch (e) {
+    addDerivLog(`Trade fail: ${e.message}`);
+    deriv.inTrade = false;
+    deriv.currentContractId = null;
+    await saveDerivToDb();
+  }
+}
+
+async function onDerivContractUpdate(c) {
+  if (!deriv.inTrade) return;
+  if (String(c.contract_id) !== String(deriv.currentContractId)) return;
+  if (c.is_sold !== 1 && !c.is_expired) return;
+  const entry = Number(c.buy_price || 0);
+  const exit = Number(c.sell_price || c.current_spot || 0);
+  const profit = Number(c.profit || 0);
+  const pnl = Number(profit.toFixed(4));
+  const win = pnl > 0;
+  const { dateStr } = getLagosTimeInfo();
+  deriv.tradesToday += 1;
+  deriv.dailyPnl = Number((deriv.dailyPnl + pnl).toFixed(4));
+  if (win) {
+    deriv.winsToday += 1;
+    deriv.consecutiveLosses = 0;
+  } else {
+    deriv.lossesToday += 1;
+    deriv.consecutiveLosses += 1;
+  }
+  deriv.lastResult = { type: deriv.currentType, pnl, outcome: win ? 'WIN' : 'LOSS', entry, exit, at: new Date().toISOString() };
+  await insertDerivTrade({
+    tradeNumber: deriv.tradesToday,
+    date: deriv.currentDate || dateStr,
+    symbol: DEFAULTS.DERIV_SYMBOL,
+    type: deriv.currentType,
+    stake: DEFAULTS.DERIV_STAKE,
+    entryPrice: entry,
+    exitPrice: exit,
+    pnl,
+    outcome: win ? 'WIN' : 'LOSS',
+    contractId: String(deriv.currentContractId),
+    closedAt: new Date().toISOString(),
+  });
+  addDerivLog(`${win ? 'WIN' : 'LOSS'} ${deriv.currentType} | Entry ${entry} Exit ${exit} | PnL $${pnl} | Today: ${deriv.tradesToday} trades W:${deriv.winsToday} L:${deriv.lossesToday} Daily:$${deriv.dailyPnl}`);
+  const refPrice = Number(c.current_spot || c.exit_spot || deriv.lastPrice || entry);
+  if (Number.isFinite(refPrice) && refPrice > 0) deriv.referencePrice = refPrice;
+  if (deriv.consecutiveLosses >= DEFAULTS.DERIV_MAX_CONSEC_LOSSES) {
+    deriv.cooldownUntil = Date.now() + DEFAULTS.DERIV_COOLDOWN_MINUTES * 60 * 1000;
+    addDerivLog(`3 losses in a row - Deriv PAUSED 15m`);
+  }
+  if (deriv.dailyPnl <= -Math.abs(DEFAULTS.DERIV_DAILY_LOSS)) {
+    addDerivLog(`Daily loss -$${DEFAULTS.DERIV_DAILY_LOSS} hit - Deriv STOPPED for today`);
+  }
+  deriv.inTrade = false;
+  deriv.currentContractId = null;
+  deriv.currentType = null;
+  await saveDerivToDb();
+}
+
+// ==========================================
+// 7. MAIN SOL ENGINE - V11 UNCHANGED
 // ==========================================
 async function runTradingCycle() {
   if (!state.isRunning) return;
   try {
     const { dateStr } = getLagosTimeInfo();
     if (state.currentDate !== dateStr) await resetDailyStats(dateStr);
-
     const livePrice = await fetchLivePrice();
     state.lastPrice = livePrice;
     state.priceHistory.push(livePrice);
     if (state.priceHistory.length > DEFAULTS.PRICE_WINDOW_SIZE) state.priceHistory.shift();
-
-    // --- IN POSITION: 2x HARD SELL ONLY, NO SL, NO TRAIL ---
     if (state.inPosition && state.entryPrice) {
       if (state.highestPriceSinceEntry === null || livePrice > state.highestPriceSinceEntry) {
         state.highestPriceSinceEntry = livePrice;
@@ -770,7 +1091,6 @@ async function runTradingCycle() {
       if (!state.hardSell1Price) state.hardSell1Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_1_PERCENT)).toFixed(4));
       if (!state.hardSell2Price) state.hardSell2Price = Number((state.entryPrice * (1 + DEFAULTS.HARD_SELL_2_PERCENT)).toFixed(4));
       state.takeProfitPrice = state.hardSell2Price;
-
       if (livePrice >= state.hardSell1Price) {
         await executeMarketSell(livePrice, 'HARD_SELL_1 (+0.8%)');
       } else if (livePrice >= state.hardSell2Price) {
@@ -782,10 +1102,8 @@ async function runTradingCycle() {
       await saveStateToDb();
       return;
     }
-
     if (state.consecutiveLosses >= DEFAULTS.MAX_CONSECUTIVE_LOSSES) return;
     if (state.dailyPnlUsdt <= -Math.abs(Number(state.maxDailyLossUsdt))) return;
-
     if (state.cooldownUntil && Date.now() < state.cooldownUntil) {
       if (!state.referencePrice) {
         state.referencePrice = livePrice;
@@ -796,50 +1114,39 @@ async function runTradingCycle() {
       await saveStateToDb();
       return;
     }
-
     if (!state.referencePrice) {
       state.cooldownUntil = null;
       await setReferencePrice(livePrice);
       return;
     }
-
     await updateTrailingReference(livePrice);
-
-    // --- FLOOR GUARD - AUTO + MANUAL ---
     const floorGuard = getFloorGuard(livePrice);
     if (floorGuard.blocked) {
-      addLog(`⛔ FLOOR GUARD BLOCKED | SOL $${livePrice.toFixed(4)} <= $${DEFAULTS.MIN_PRICE_FLOOR.toFixed(2)} Floor - DO NOT BUY`);
+      addLog(`FLOOR GUARD BLOCKED | SOL $${livePrice.toFixed(4)} <= $${DEFAULTS.MIN_PRICE_FLOOR.toFixed(2)} Floor - DO NOT BUY`);
       await saveStateToDb();
       return;
     }
-
-    // --- CEILING GUARD - AUTO ONLY ---
     const ceilingGuard = getCeilingGuard(livePrice);
     if (ceilingGuard.blocked) {
-      addLog(`⛔ CEILING GUARD BLOCKED | SOL $${livePrice.toFixed(4)} > $${DEFAULTS.MAX_AUTO_BUY_PRICE.toFixed(2)} Ceiling - AUTO BUY BLOCKED, use MANUAL BUY`);
+      addLog(`CEILING GUARD BLOCKED | SOL $${livePrice.toFixed(4)} > $${DEFAULTS.MAX_AUTO_BUY_PRICE.toFixed(2)} Ceiling - AUTO BUY BLOCKED, use MANUAL BUY`);
       await saveStateToDb();
       return;
     }
-
-    // --- DROP GUARD -1.5% IN 10m - AUTO ONLY ---
     const dropGuard = getDropGuard(livePrice);
     if (dropGuard.blocked) {
-      addLog(`⛔ DROP GUARD BLOCKED | Price dropped ${dropGuard.dropPct}% in 10m | 10m ago $${dropGuard.price10mAgo.toFixed(4)} -> Now $${dropGuard.priceNow.toFixed(4)} | More than -1.5% - DO NOT BUY even if DIP -0.5% hit`);
+      addLog(`DROP GUARD BLOCKED | Price dropped ${dropGuard.dropPct}% in 10m | 10m ago $${dropGuard.price10mAgo.toFixed(4)} -> Now $${dropGuard.priceNow.toFixed(4)} | More than -1.5% - DO NOT BUY even if DIP -0.5% hit`);
       await saveStateToDb();
       return;
     }
-
-    // --- DIP BUY -0.5% FROM LAST SELL - AUTO ONLY ---
     if (!state.buyTargetPrice) {
       state.buyTargetPrice = Number((state.referencePrice * (1 - DEFAULTS.DIP_BUY_PERCENT)).toFixed(4));
     }
     const dipPct = Number((((livePrice - state.referencePrice) / state.referencePrice) * 100).toFixed(3));
-
     if (livePrice <= state.buyTargetPrice) {
-      addLog(`✅ DIP BUY TRIGGERED | Last Sell: $${state.referencePrice.toFixed(4)} | Now: $${livePrice.toFixed(4)} (${dipPct}%) | Target was <= $${state.buyTargetPrice} (-0.5%) | Drop Guard OK - Buying...`);
+      addLog(`DIP BUY TRIGGERED | Last Sell: $${state.referencePrice.toFixed(4)} | Now: $${livePrice.toFixed(4)} (${dipPct}%) | Target was <= $${state.buyTargetPrice} (-0.5%) | Drop Guard OK - Buying...`);
       await executeMarketBuy(livePrice, 'AUTO');
     } else {
-      addLog(`⏳ WAITING FOR DIP | Last Sell: $${state.referencePrice.toFixed(4)} | Now: $${livePrice.toFixed(4)} (${dipPct}%) | Need <= $${state.buyTargetPrice} (-0.5%) - Need $${Number((state.buyTargetPrice - livePrice).toFixed(4))} more to drop`);
+      addLog(`WAITING FOR DIP | Last Sell: $${state.referencePrice.toFixed(4)} | Now: $${livePrice.toFixed(4)} (${dipPct}%) | Need <= $${state.buyTargetPrice} (-0.5%) - Need $${Number((state.buyTargetPrice - livePrice).toFixed(4))} more to drop`);
       await saveStateToDb();
     }
   } catch (error) {
@@ -849,7 +1156,7 @@ async function runTradingCycle() {
 }
 
 // ==========================================
-// 8. ROUTES
+// 8. ROUTES - V11 + DERIV IN DASHBOARD
 // ==========================================
 function requireAdminAuth(req, res, next) {
   const secret = process.env.ADMIN_SECRET;
@@ -865,43 +1172,24 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL/USDT Spot Bot Backend - V11 - DIP BUY -0.5% + DROP GUARD -1.5% + FLOOR $56 + CEILING $71 AUTO ONLY + MANUAL BUY + NOTIONAL FIX',
+    service: 'SOL + Deriv R_100 Bot - V12',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
+    derivMode: DERIV_MODE,
+    derivSymbol: DEFAULTS.DERIV_SYMBOL,
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
     lastPrice: state.lastPrice,
     inPosition: state.inPosition,
     referencePrice: state.referencePrice,
     buyTargetPrice: state.buyTargetPrice,
-    dipBuyPercent: DEFAULTS.DIP_BUY_PERCENT,
-    takeProfitPrice: state.takeProfitPrice,
-    hardSell1Price: state.hardSell1Price,
-    hardSell2Price: state.hardSell2Price,
-    stopLossPrice: null,
-    trailStartPrice: null,
-    trailingStopPrice: null,
-    highestPriceSinceEntry: state.highestPriceSinceEntry,
-    trailingActive: false,
-    trailingInfo: getHardSellInfo(),
-    hardSellInfo: getHardSellInfo(),
-    adaptiveMode: 'DIP_0.5',
-    adaptiveLabel: getAdaptiveLabel(),
-    lastTradeOutcome: state.lastTradeOutcome,
-    dropGuard: getDropGuard(state.lastPrice || 0),
-    floorGuard: getFloorGuard(state.lastPrice || 0),
-    ceilingGuard: getCeilingGuard(state.lastPrice || 0),
-    configSummary: 'V11: DIP BUY -0.5% FROM LAST SELL + DROP GUARD -1.5% + FLOOR $56 + CEILING $71 AUTO ONLY | Cooldown 15m | HARD SELL 1 +0.8% | NO SL | NO TRAIL | NOTIONAL AUTO-CLEAR | MANUAL BUY bypasses Dip/Ceiling/Drop but NOT Floor $56',
-    statsToday: {
-      trades: state.tradesToday,
-      wins: state.winsToday, losses: state.lossesToday,
-      consecutiveLosses: state.consecutiveLosses, dailyPnlUsdt: state.dailyPnlUsdt,
-    },
+    deriv: deriv,
   });
 });
 
 app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
   try {
     const trades = await getRecentTradesFromDb(50);
+    const derivTrades = await getRecentDerivTrades(50);
     const dailyReport = state.currentDate ? await getDailyReport(state.currentDate) : null;
     const weeklyReport = await getWeeklyReport();
     const liveProfit = calcLiveProfit();
@@ -949,9 +1237,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         rollingAvg10m: getRollingAverage(state.priceHistory.slice(-DEFAULTS.PRICE_WINDOW_10M)),
         referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice,
         cooldownUntil: state.cooldownUntil,
-        dropGuard,
-        floorGuard,
-        ceilingGuard,
+        dropGuard, floorGuard, ceilingGuard,
         price10mAgo: dropGuard.price10mAgo,
         dropPct10m: dropGuard.dropPct,
       },
@@ -964,22 +1250,24 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         purchasedQty: state.purchasedQty,
         trailing,
       },
-      liveProfit,
-      trailing,
-      hardSellInfo: trailing,
-      dropGuard,
-      floorGuard,
-      ceilingGuard,
-      accountBalance,
+      liveProfit, trailing, hardSellInfo: trailing,
+      dropGuard, floorGuard, ceilingGuard, accountBalance,
       statsToday: {
         trades: state.tradesToday,
         wins: state.winsToday, losses: state.lossesToday,
         consecutiveLosses: state.consecutiveLosses, dailyPnlUsdt: state.dailyPnlUsdt,
       },
-      dailyReport,
-      weeklyReport,
-      trades,
-      logs: state.logs,
+      dailyReport, weeklyReport, trades, logs: state.logs,
+      deriv: {
+        enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE,
+        symbol: DEFAULTS.DERIV_SYMBOL, loginid: deriv.loginid, balance: deriv.balance, currency: deriv.currency,
+        lastPrice: deriv.lastPrice, referencePrice: deriv.referencePrice, inTrade: deriv.inTrade,
+        currentType: deriv.currentType, currentContractId: deriv.currentContractId,
+        stake: DEFAULTS.DERIV_STAKE, duration: '5 ticks', signal: deriv.lastSignal, lastResult: deriv.lastResult,
+        tradesToday: deriv.tradesToday, winsToday: deriv.winsToday, lossesToday: deriv.lossesToday,
+        consecutiveLosses: deriv.consecutiveLosses, dailyPnl: deriv.dailyPnl, cooldownUntil: deriv.cooldownUntil,
+        isRunning: deriv.isRunning, trades: derivTrades,
+      },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -1016,12 +1304,21 @@ app.post('/api/admin/config', requireAdminAuth, async (req, res) => {
 });
 
 app.post('/api/admin/pause', requireAdminAuth, async (req, res) => {
-  state.isRunning = false; addLog('Bot PAUSED via Admin Dashboard.'); await saveStateToDb();
+  state.isRunning = false;
+  deriv.isRunning = false;
+  addLog('Bot PAUSED via Admin Dashboard. (SOL + Deriv)');
+  await saveStateToDb();
+  await saveDerivToDb();
   res.json({ message: 'Bot paused', isRunning: state.isRunning });
 });
 
 app.post('/api/admin/resume', requireAdminAuth, async (req, res) => {
-  state.isRunning = true; addLog('Bot RESUMED via Admin Dashboard.'); await saveStateToDb();
+  state.isRunning = true;
+  deriv.isRunning = true;
+  deriv.cooldownUntil = null;
+  addLog('Bot RESUMED via Admin Dashboard. (SOL + Deriv)');
+  await saveStateToDb();
+  await saveDerivToDb();
   res.json({ message: 'Bot resumed', isRunning: state.isRunning });
 });
 
@@ -1040,7 +1337,7 @@ app.post('/api/admin/manual-buy', requireAdminAuth, async (req, res) => {
     state.lastPrice = price;
     const floorGuard = getFloorGuard(price);
     if (floorGuard.blocked) {
-      addLog(`⛔ MANUAL BUY BLOCKED by FLOOR | SOL $${price.toFixed(4)} <= $56.00 Floor - Manual Buy also blocked`);
+      addLog(`MANUAL BUY BLOCKED by FLOOR | SOL $${price.toFixed(4)} <= $56.00 Floor - Manual Buy also blocked`);
       await saveStateToDb();
       return res.status(400).json({ error: `Manual Buy blocked: SOL $${price.toFixed(4)} <= $56.00 Floor. Floor applies to Manual Buy too.` });
     }
@@ -1064,7 +1361,6 @@ app.post('/api/admin/panic-sell', requireAdminAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// V11 NEW: Force clear stuck dust position - for TESTNET / NOTIONAL stuck
 app.post('/api/admin/force-clear', requireAdminAuth, async (req, res) => {
   try {
     if (!state.inPosition) return res.status(400).json({ error: 'No open position to clear.' });
@@ -1075,8 +1371,31 @@ app.post('/api/admin/force-clear', requireAdminAuth, async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+app.post('/api/admin/deriv/pause', requireAdminAuth, async (req, res) => {
+  deriv.isRunning = false;
+  addDerivLog('Deriv PAUSED');
+  await saveDerivToDb();
+  res.json({ message: 'Deriv paused' });
+});
+
+app.post('/api/admin/deriv/resume', requireAdminAuth, async (req, res) => {
+  deriv.isRunning = true;
+  deriv.cooldownUntil = null;
+  addDerivLog('Deriv RESUMED');
+  await saveDerivToDb();
+  res.json({ message: 'Deriv resumed' });
+});
+
+app.post('/api/admin/deriv/reset-ref', requireAdminAuth, async (req, res) => {
+  if (deriv.inTrade) return res.status(400).json({ error: 'In Deriv trade - wait' });
+  deriv.referencePrice = deriv.lastPrice;
+  deriv.lastSignal = `Ref reset $${deriv.lastPrice}`;
+  await saveDerivToDb();
+  res.json({ message: 'Deriv ref reset', referencePrice: deriv.referencePrice });
+});
+
 // ==========================================
-// 9. STARTUP
+// 9. STARTUP - V11 + DERIV
 // ==========================================
 const PORT = process.env.PORT || 3000;
 initDatabase()
@@ -1084,10 +1403,11 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) with Neon DB - V11: DIP BUY -0.5% FROM LAST SELL + DROP GUARD -1.5% + FLOOR $56 + CEILING $71 AUTO ONLY + MANUAL BUY + NOTIONAL FIX | Cooldown 15m FIXED | HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 - V12: SOL DIP BUY -0.5% + DERIV Up/Down 5 ticks $0.35 fixed 1-at-a-time | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
       setInterval(syncBinanceTime, 60 * 60 * 1000);
+      connectDeriv();
     });
   });
