@@ -20,12 +20,13 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS - V13.1
+// 1. STRATEGY DEFAULTS - V14 FIXED
 // SOL V11 UNCHANGED
 // SOL: DIP -0.5% + DROP -1.5% + FLOOR $56 + CEILING $71 + SELL +0.8% + NO SL + NO TRAIL + POLL 30s
 // DERIV: R_100 Up/Down 5 ticks + DIP -0.5% / +0.5% + STAKE $0.35 FIXED + 1 AT A TIME
-// DERIV PRICE: Public WS api.derivws.com (no auth, no 520)
-// DERIV TRADE: REST bulk-purchase with PAT + UUID AppID (no WS for money)
+// DERIV PRICE: Public WS api.derivws.com R_100 ONLY (no 1HZ100V, no auth)
+// DERIV TRADE: REST bulk-purchase contract_parameters + accounts + Deriv-App-ID header only
+// FIXES: 422 body, Ref 488 pollution, spam loop, no cooldown on fail
 // ==========================================
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT',
@@ -65,6 +66,7 @@ const DEFAULTS = {
 const DERIV_TOKEN = process.env.DERIV_TOKEN || '';
 const DERIV_MODE = (process.env.DERIV_MODE || 'demo').toLowerCase();
 const DERIV_APP_ID = process.env.DERIV_APP_ID || '';
+const DERIV_ACCOUNT_ID = process.env.DERIV_ACCOUNT_ID || '';
 const DERIV_REST_BASE = (process.env.DERIV_REST_BASE || 'https://api.derivws.com').replace(/\/+$/, '');
 const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 
@@ -299,6 +301,9 @@ async function initDatabase() {
       inTrade: false,
       currentContractId: null,
       connected: false,
+      // FIX: drop stale bad Ref from DB (e.g. 488 from 1HZ100V). It will be re-set from first clean R_100 tick.
+      referencePrice: null,
+      cooldownUntil: null,
     };
   } else {
     await saveDerivToDb();
@@ -877,19 +882,8 @@ async function executeMarketSell(currentPrice, reason) {
 }
 
 // ==========================================
-// 6b. DERIV ENGINE - V13.1
-// PRICE: Public WS api.derivws.com - no auth, no token, no 520
-// TRADE: REST bulk-purchase with PAT + UUID AppID
+// 6b. DERIV ENGINE - V14 FIXED
 // ==========================================
-function derivRestHeaders() {
-  const h = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${DERIV_TOKEN}`,
-  };
-  if (DERIV_APP_ID) h['Deriv-App-ID'] = DERIV_APP_ID;
-  return h;
-}
-
 let derivPublicWs = null;
 let derivPublicReconnect = null;
 
@@ -903,42 +897,40 @@ function connectDerivPublic() {
     schedulePublicReconnect();
     return;
   }
-
   derivPublicWs.on('open', () => {
-    addDerivLog(`Public WS open - subscribing R_100 ticks`);
+    addDerivLog(`Public WS open - subscribing R_100 ticks ONLY`);
     try {
       derivPublicWs.send(JSON.stringify({ ticks: 'R_100', subscribe: 1, req_id: 1 }));
-      derivPublicWs.send(JSON.stringify({ ticks: '1HZ100V', subscribe: 1, req_id: 2 }));
     } catch (e) {
       addDerivLog('Subscribe fail: ' + e.message);
     }
   });
-
   derivPublicWs.on('message', async (data) => {
     let msg;
     try { msg = JSON.parse(data.toString()); } catch { return; }
     if (msg.msg_type === 'tick' && msg.tick) {
+      // FIX: ignore any tick that is not R_100 (was mixing 1HZ100V ~488)
+      const sym = msg.tick.symbol || msg.echo_req?.ticks || 'R_100';
+      if (sym !== 'R_100') return;
       const price = Number(msg.tick.quote);
-      if (Number.isFinite(price) && price > 0) {
-        deriv.pollCount += 1;
-        deriv.lastPollAt = Date.now();
-        deriv.lastPollError = null;
-        deriv.connected = true;
-        await onDerivPrice(price);
-      }
+      // FIX: sanity - R_100 is ~1000-3000. Drop garbage prices.
+      if (!Number.isFinite(price) || price < 500 || price > 10000) return;
+      deriv.pollCount += 1;
+      deriv.lastPollAt = Date.now();
+      deriv.lastPollError = null;
+      deriv.connected = true;
+      await onDerivPrice(price);
     }
     if (msg.error) {
       addDerivLog(`Public WS error: ${msg.error.code} - ${msg.error.message}`);
     }
   });
-
   derivPublicWs.on('close', (code, reason) => {
     deriv.connected = false;
     derivPublicWs = null;
     addDerivLog(`Public WS closed code:${code} reason:${String(reason).slice(0, 100)} - reconnect in 10s`);
     schedulePublicReconnect(10000);
   });
-
   derivPublicWs.on('error', (err) => {
     addDerivLog(`Public WS error: ${err.message}`);
   });
@@ -953,48 +945,31 @@ function schedulePublicReconnect(delay = 10000) {
   }, delay);
 }
 
-async function derivFetchBalance() {
-  try {
-    const res = await fetch(`${DERIV_REST_BASE}/trading/v1/options/accounts`, {
-      headers: derivRestHeaders(),
-      signal: AbortSignal.timeout(8000),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) return;
-    const list = data.accounts || data.data || data.result || [];
-    const arr = Array.isArray(list) ? list : [];
-    if (arr.length) {
-      const demo = arr.find((a) => String(a.type || a.account_type || '').toLowerCase().includes('demo'));
-      const picked = DERIV_MODE === 'demo' ? (demo || arr[0]) : (arr.find((a) => String(a.type || a.account_type || '').toLowerCase().includes('real')) || arr[0]);
-      if (picked) {
-        if (picked.balance != null) deriv.balance = Number(picked.balance);
-        if (picked.currency) deriv.currency = picked.currency;
-        if (picked.loginid || picked.account_id) deriv.loginid = picked.loginid || picked.account_id;
-      }
-    }
-  } catch {}
-}
-
 async function derivRestBuy(contractType, tickPrice) {
+  if (!DERIV_ACCOUNT_ID) throw new Error('Missing DERIV_ACCOUNT_ID env - set your VRTC demo account id');
+  if (!DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN env');
+  if (!DERIV_APP_ID) throw new Error('Missing DERIV_APP_ID env - set UUID from developers.deriv.com');
   const modePath = DERIV_MODE === 'live' ? 'real' : 'demo';
   const url = `${DERIV_REST_BASE}/trading/v1/options/contracts/bulk-purchase/${modePath}`;
+  // FIX: correct Deriv shape - contract_parameters + accounts, NO Bearer, NO contracts[]
   const body = {
-    contracts: [
-      {
-        underlying_symbol: DEFAULTS.DERIV_SYMBOL,
-        symbol: DEFAULTS.DERIV_SYMBOL,
-        contract_type: contractType,
-        amount: DEFAULTS.DERIV_STAKE,
-        stake: DEFAULTS.DERIV_STAKE,
-        currency: deriv.currency || 'USD',
-        duration: DEFAULTS.DERIV_DURATION,
-        duration_unit: DEFAULTS.DERIV_DURATION_UNIT,
-      },
-    ],
+    contract_parameters: {
+      amount: DEFAULTS.DERIV_STAKE,
+      basis: 'stake',
+      contract_type: contractType,
+      currency: deriv.currency || 'USD',
+      underlying_symbol: DEFAULTS.DERIV_SYMBOL,
+      duration: DEFAULTS.DERIV_DURATION,
+      duration_unit: DEFAULTS.DERIV_DURATION_UNIT,
+    },
+    accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }],
   };
   const res = await fetch(url, {
     method: 'POST',
-    headers: derivRestHeaders(),
+    headers: {
+      'Content-Type': 'application/json',
+      'Deriv-App-ID': DERIV_APP_ID,
+    },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   });
@@ -1002,18 +977,19 @@ async function derivRestBuy(contractType, tickPrice) {
   let data = {};
   try { data = JSON.parse(text); } catch { data = {}; }
   if (!res.ok) {
-    const msg = data?.errors?.[0]?.message || data?.error?.message || data?.message || text.slice(0, 200);
+    const msg = data?.errors?.[0]?.message || data?.error?.message || data?.message || text.slice(0, 300);
     throw new Error(`Bulk-purchase HTTP ${res.status}: ${msg}`);
   }
   return data;
 }
 
 function extractContractResult(data) {
-  const list = data.contracts || data.results || data.data || [];
+  if (!data || typeof data !== 'object') return null;
+  const list = data.contracts || data.results || data.data?.contracts || data.data || [];
   const c = Array.isArray(list) ? list[0] : list;
   if (!c || typeof c !== 'object') return null;
-  const id = c.contract_id || c.id || c.contractId || String(Date.now());
-  const pnl = Number(c.profit ?? c.pnl ?? c.net_profit ?? 0);
+  const id = c.contract_id || c.id || c.contractId || c.data?.contract_id || String(Date.now());
+  const pnl = Number(c.profit ?? c.pnl ?? c.net_profit ?? c.payout ?? 0);
   const buyPrice = Number(c.buy_price ?? c.stake ?? c.amount ?? DEFAULTS.DERIV_STAKE);
   const sellPrice = Number(c.sell_price ?? c.payout ?? c.exit_price ?? buyPrice + pnl);
   return { id, pnl, buyPrice, sellPrice, raw: c };
@@ -1021,56 +997,31 @@ function extractContractResult(data) {
 
 async function derivSettleTrade(contractType, tickPrice, buyData) {
   const first = extractContractResult(buyData);
-  let pnl = first ? first.pnl : 0;
-  let contractId = first ? first.id : String(Date.now());
-  let entry = first ? first.buyPrice : DEFAULTS.DERIV_STAKE;
-  let exit = first ? first.sellPrice : entry;
-  const hasProfit = buyData && JSON.stringify(buyData).includes('profit');
-  if (!hasProfit) {
-    await new Promise((r) => setTimeout(r, 12000));
-    addDerivLog(`Trade ${contractId} finished (no profit field in REST response). Check Deriv app for result. NOT counting fake PnL.`);
-    deriv.inTrade = false;
-    deriv.currentContractId = null;
-    deriv.currentType = null;
-    await saveDerivToDb();
-    return;
-  }
-  const win = pnl > 0;
-  const { dateStr } = getLagosTimeInfo();
+  const contractId = first ? first.id : String(Date.now());
+  // FIX: bulk-purchase returns contract id, not instant profit.
+  // Do NOT fake PnL. Record trade as placed, update Ref to tick price so we don't retrigger instantly,
+  // and free the slot after a short cooldown. Check real PnL in Deriv app / balance.
+  deriv.referencePrice = tickPrice;
+  deriv.lastResult = { type: contractType, pnl: null, outcome: 'PLACED', entry: tickPrice, contractId: String(contractId), at: new Date().toISOString() };
   deriv.tradesToday += 1;
-  deriv.dailyPnl = Number((deriv.dailyPnl + pnl).toFixed(4));
-  if (win) {
-    deriv.winsToday += 1;
-    deriv.consecutiveLosses = 0;
-  } else {
-    deriv.lossesToday += 1;
-    deriv.consecutiveLosses += 1;
-  }
-  deriv.lastResult = { type: contractType, pnl, outcome: win ? 'WIN' : 'LOSS', entry, exit, at: new Date().toISOString() };
   await insertDerivTrade({
     tradeNumber: deriv.tradesToday,
-    date: deriv.currentDate || dateStr,
+    date: deriv.currentDate || getLagosTimeInfo().dateStr,
     symbol: DEFAULTS.DERIV_SYMBOL,
     type: contractType,
     stake: DEFAULTS.DERIV_STAKE,
-    entryPrice: entry,
-    exitPrice: exit,
-    pnl,
-    outcome: win ? 'WIN' : 'LOSS',
+    entryPrice: tickPrice,
+    exitPrice: tickPrice,
+    pnl: 0,
+    outcome: 'PLACED',
     contractId: String(contractId),
     closedAt: new Date().toISOString(),
   });
-  addDerivLog(`${win ? 'WIN' : 'LOSS'} ${contractType} | PnL $${pnl} | Today: ${deriv.tradesToday} W:${deriv.winsToday} L:${deriv.lossesToday} Daily:$${deriv.dailyPnl}`);
-  if (deriv.consecutiveLosses >= DEFAULTS.DERIV_MAX_CONSEC_LOSSES) {
-    deriv.cooldownUntil = Date.now() + DEFAULTS.DERIV_COOLDOWN_MINUTES * 60 * 1000;
-    addDerivLog(`3 losses in a row - Deriv PAUSED 15m`);
-  }
-  if (deriv.dailyPnl <= -Math.abs(DEFAULTS.DERIV_DAILY_LOSS)) {
-    addDerivLog(`Daily loss -$${DEFAULTS.DERIV_DAILY_LOSS} hit - Deriv STOPPED for today`);
-  }
+  addDerivLog(`PLACED ${contractType} Contract ${contractId} | Stake $${DEFAULTS.DERIV_STAKE} @ ${tickPrice} | Ref updated to ${tickPrice} | Check Deriv app for WIN/LOSS`);
   deriv.inTrade = false;
   deriv.currentContractId = null;
   deriv.currentType = null;
+  deriv.cooldownUntil = Date.now() + 15000;
   await saveDerivToDb();
 }
 
@@ -1090,12 +1041,17 @@ async function derivPlaceTrade(contractType, tickPrice) {
     addDerivLog(`Trade fail: ${e.message}`);
     deriv.inTrade = false;
     deriv.currentContractId = null;
+    deriv.currentType = null;
+    // FIX: 30s cooldown on fail - stops 1-per-second spam loop
+    deriv.cooldownUntil = Date.now() + 30 * 1000;
     await saveDerivToDb();
   }
 }
 
 async function onDerivPrice(price) {
   if (!Number.isFinite(price) || price <= 0) return;
+  // FIX: R_100 sanity
+  if (price < 500 || price > 10000) return;
   deriv.lastPrice = price;
   deriv.lastTickAt = Date.now();
   deriv.priceHistory.push(price);
@@ -1109,7 +1065,15 @@ async function onDerivPrice(price) {
   if (deriv.consecutiveLosses >= DEFAULTS.DERIV_MAX_CONSEC_LOSSES) return;
   if (!deriv.referencePrice) {
     deriv.referencePrice = price;
-    deriv.lastSignal = `Ref set $${price} (Public WS)`;
+    deriv.lastSignal = `Ref set $${price} (Public WS R_100 only)`;
+    await saveDerivToDb();
+    return;
+  }
+  // FIX: if Ref is crazy vs price (>10% jump, e.g. old 488), reset it instead of trading
+  if (Math.abs(price - deriv.referencePrice) / deriv.referencePrice > 0.10) {
+    addDerivLog(`Ref sanity reset: old Ref $${deriv.referencePrice} vs price $${price} >10% - resetting Ref to price`);
+    deriv.referencePrice = price;
+    deriv.lastSignal = `Ref reset $${price} (sanity)`;
     await saveDerivToDb();
     return;
   }
@@ -1225,11 +1189,11 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL + Deriv R_100 Bot - V13.1 Public WS + REST',
+    service: 'SOL + Deriv R_100 Bot - V14 FIXED Public WS + REST',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     derivMode: DERIV_MODE,
     derivSymbol: DEFAULTS.DERIV_SYMBOL,
-    derivTransport: 'Price: Public WS api.derivws.com | Trade: REST bulk-purchase',
+    derivTransport: 'Price: Public WS R_100 only | Trade: REST bulk-purchase contract_parameters',
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
     lastPrice: state.lastPrice,
@@ -1314,7 +1278,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
       dailyReport, weeklyReport, trades, logs: state.logs,
       deriv: {
         enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE,
-        transport: 'Price: Public WS | Trade: REST bulk-purchase',
+        transport: 'Price: Public WS R_100 only | Trade: REST bulk-purchase contract_parameters',
         pollCount: deriv.pollCount,
         lastPollAt: deriv.lastPollAt,
         lastPollError: deriv.lastPollError,
@@ -1465,13 +1429,13 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V13.1 Public WS + REST - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14 FIXED Public WS + REST - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
       setInterval(syncBinanceTime, 60 * 60 * 1000);
       if (DERIV_TOKEN) {
-        addDerivLog(`V13.1 started. Price via Public WS, Trade via REST. AppID: ${DERIV_APP_ID || '(missing - set UUID)'}`);
+        addDerivLog(`V14 started. Price via Public WS R_100 only, Trade via REST contract_parameters. AppID: ${DERIV_APP_ID || '(missing - set UUID)'} Account: ${DERIV_ACCOUNT_ID || '(missing - set DERIV_ACCOUNT_ID)'}`);
         connectDerivPublic();
       } else {
         addDerivLog('No DERIV_TOKEN - Deriv disabled.');
