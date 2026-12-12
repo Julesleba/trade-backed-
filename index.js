@@ -20,8 +20,8 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS - V12
-// SOL V11 UNCHANGED + DERIV R_100 NEW
+// 1. STRATEGY DEFAULTS - V12.1
+// SOL V11 UNCHANGED + DERIV R_100 FIXED
 // SOL: DIP -0.5% + DROP -1.5% + FLOOR $56 + CEILING $71 + SELL +0.8% + NO SL + NO TRAIL
 // DERIV: R_100 Up/Down 5 ticks + DIP BOUNCE -0.5% / +0.5% + STAKE $0.35 FIXED + 1 AT A TIME
 // ==========================================
@@ -65,7 +65,7 @@ const DERIV_APP_ID = process.env.DERIV_APP_ID || '1089';
 const DERIV_WS_URL = `wss://ws.derivws.com/websockets/v3?app_id=${DERIV_APP_ID}`;
 
 // ==========================================
-// 2. NEON DB & BINANCE SPOT CONFIG - UNCHANGED FROM V11
+// 2. NEON DB & BINANCE SPOT CONFIG
 // ==========================================
 if (!process.env.DATABASE_URL) {
   console.error('Missing DATABASE_URL in environment variables.');
@@ -137,7 +137,7 @@ async function binanceSignedRequest(method, path, params = {}) {
 }
 
 // ==========================================
-// 3. BOT STATE - SOL UNCHANGED + DERIV NEW
+// 3. BOT STATE
 // ==========================================
 let state = {
   isRunning: true,
@@ -202,7 +202,7 @@ function calcDailyLossFromAmount(amountUsdt) {
 }
 
 // ==========================================
-// 4. DATABASE - V11 TABLES + 2 NEW DERIV TABLES
+// 4. DATABASE
 // ==========================================
 async function initDatabase() {
   await db.query(`
@@ -428,7 +428,7 @@ async function getWeeklyReport() {
 }
 
 // ==========================================
-// 5. HELPERS - V11 UNCHANGED
+// 5. HELPERS
 // ==========================================
 function addLog(message) {
   const timestamp = new Date().toLocaleString('en-GB', { timeZone: DEFAULTS.TIMEZONE });
@@ -533,14 +533,17 @@ function getHardSellInfo() {
     trailStopText: 'NO TRAIL - NO PULLBACK',
   };
 }
-function getTrailingInfo() { return getHardSellInfo(); }
+
+function getTrailingInfo() {
+  return getHardSellInfo();
+}
 
 async function resetDailyStats(newDateStr) {
   if (state.currentDate) {
     try {
       const y = await getDailyReport(state.currentDate);
       addLog(`DAILY REPORT ${y.date} | Trades: ${y.trades} | Wins: ${y.wins} | Losses: ${y.losses} | Total PnL: $${y.totalPnlUsdt} | ${y.verdict}`);
-    } catch (e) { }
+    } catch (e) {}
   }
   state.currentDate = newDateStr;
   state.referencePrice = null;
@@ -587,7 +590,7 @@ async function isUptrend(livePrice) {
 }
 
 // ==========================================
-// 5b. LIVE PROFIT + BALANCE - V11 UNCHANGED
+// 5b. LIVE PROFIT + BALANCE
 // ==========================================
 function calcLiveProfit() {
   const dailyClosed = Number(state.dailyPnlUsdt || 0);
@@ -727,7 +730,7 @@ async function getRealAccountBalance() {
 }
 
 // ==========================================
-// 6. BINANCE EXCHANGE - V11 UNCHANGED
+// 6. BINANCE EXCHANGE
 // ==========================================
 async function fetchLivePrice() {
   const data = await binancePublicRequest('/v3/ticker/price', { symbol: DEFAULTS.SYMBOL });
@@ -867,7 +870,7 @@ async function executeMarketSell(currentPrice, reason) {
 }
 
 // ==========================================
-// 6b. DERIV ENGINE - V12 NEW - R_100 UP/DOWN 5 TICKS
+// 6b. DERIV ENGINE - V12.1 FIXED - USES ws .on() API
 // ==========================================
 let derivWs = null;
 let derivReqId = 1;
@@ -876,7 +879,9 @@ let derivReconnectTimer = null;
 
 function derivSend(obj) {
   return new Promise((resolve, reject) => {
-    if (!derivWs || derivWs.readyState !== 1) return reject(new Error('Deriv WS not connected'));
+    if (!derivWs || derivWs.readyState !== WebSocket.OPEN) {
+      return reject(new Error('Deriv WS not connected'));
+    }
     const id = ++derivReqId;
     obj.req_id = id;
     derivPending.set(id, { resolve, reject, at: Date.now() });
@@ -895,18 +900,25 @@ function connectDeriv() {
     addDerivLog('No DERIV_TOKEN - Deriv disabled. Add DERIV_TOKEN in Render Env.');
     return;
   }
-  if (derivWs && (derivWs.readyState === 0 || derivWs.readyState === 1)) return;
+  if (derivWs && (derivWs.readyState === WebSocket.CONNECTING || derivWs.readyState === WebSocket.OPEN)) {
+    return;
+  }
+  addDerivLog(`Connecting Deriv... AppID:${DERIV_APP_ID} Mode:${DERIV_MODE} Token len:${DERIV_TOKEN.length} starts:${DERIV_TOKEN.slice(0, 4)}`);
   try {
     derivWs = new WebSocket(DERIV_WS_URL);
   } catch (e) {
-    addDerivLog('WS fail: ' + e.message);
+    addDerivLog('WS create fail: ' + e.message);
     scheduleDerivReconnect();
     return;
   }
-  derivWs.onopen = async () => {
+
+  derivWs.on('open', async () => {
     try {
       const auth = await derivSend({ authorize: DERIV_TOKEN });
-      if (auth.error) throw new Error(auth.error.message);
+      if (auth.error) {
+        addDerivLog(`AUTH FAIL: ${auth.error.code} - ${auth.error.message} - Check token at Deriv > Profile > API Token`);
+        return;
+      }
       deriv.loginid = auth.authorize?.loginid || null;
       deriv.currency = auth.authorize?.currency || 'USD';
       deriv.connected = true;
@@ -914,14 +926,20 @@ function connectDeriv() {
       addDerivLog(`Connected. Login: ${deriv.loginid} | Mode env: ${DERIV_MODE.toUpperCase()} | Token account is ${isDemoLogin ? 'DEMO' : 'REAL'}. ${(DERIV_MODE === 'demo') !== isDemoLogin ? 'MODE MISMATCH - create token while on ' + DERIV_MODE + ' account, or change DERIV_MODE to match.' : 'Mode matches.'}`);
       await derivSend({ balance: 1, subscribe: 1 });
       await derivSend({ ticks: DEFAULTS.DERIV_SYMBOL, subscribe: 1 });
+      addDerivLog(`Subscribed to ticks ${DEFAULTS.DERIV_SYMBOL} - waiting for first tick...`);
       await saveDerivToDb();
     } catch (e) {
       addDerivLog('Auth fail: ' + e.message);
     }
-  };
-  derivWs.onmessage = async (ev) => {
+  });
+
+  derivWs.on('message', async (data) => {
     let msg;
-    try { msg = JSON.parse(ev.data); } catch { return; }
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      return;
+    }
     if (msg.req_id && derivPending.has(msg.req_id)) {
       const p = derivPending.get(msg.req_id);
       derivPending.delete(msg.req_id);
@@ -937,23 +955,30 @@ function connectDeriv() {
     if (msg.msg_type === 'proposal_open_contract' && msg.proposal_open_contract) {
       await onDerivContractUpdate(msg.proposal_open_contract);
     }
-  };
-  derivWs.onclose = () => {
+    if (msg.error) {
+      addDerivLog(`Deriv API error: ${msg.error.code} - ${msg.error.message}`);
+    }
+  });
+
+  derivWs.on('close', (code, reason) => {
     deriv.connected = false;
-    addDerivLog('Disconnected - reconnecting in 5s');
-    scheduleDerivReconnect();
-  };
-  derivWs.onerror = () => {
-    try { derivWs.close(); } catch {}
-  };
+    derivWs = null;
+    addDerivLog(`Disconnected code:${code} reason:${reason.toString().slice(0, 100)} - reconnect in 10s`);
+    scheduleDerivReconnect(10000);
+  });
+
+  derivWs.on('error', (err) => {
+    addDerivLog(`WS error: ${err.message} - waiting for close event, NOT closing manually`);
+  });
 }
 
-function scheduleDerivReconnect() {
+function scheduleDerivReconnect(delay = 10000) {
   if (derivReconnectTimer) return;
   derivReconnectTimer = setTimeout(() => {
     derivReconnectTimer = null;
+    derivWs = null;
     connectDeriv();
-  }, 5000);
+  }, delay);
 }
 
 async function onDerivTick(price) {
@@ -1073,7 +1098,7 @@ async function onDerivContractUpdate(c) {
 }
 
 // ==========================================
-// 7. MAIN SOL ENGINE - V11 UNCHANGED
+// 7. MAIN SOL ENGINE
 // ==========================================
 async function runTradingCycle() {
   if (!state.isRunning) return;
@@ -1156,7 +1181,7 @@ async function runTradingCycle() {
 }
 
 // ==========================================
-// 8. ROUTES - V11 + DERIV IN DASHBOARD
+// 8. ROUTES
 // ==========================================
 function requireAdminAuth(req, res, next) {
   const secret = process.env.ADMIN_SECRET;
@@ -1172,7 +1197,7 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL + Deriv R_100 Bot - V12',
+    service: 'SOL + Deriv R_100 Bot - V12.1',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     derivMode: DERIV_MODE,
     derivSymbol: DEFAULTS.DERIV_SYMBOL,
@@ -1395,7 +1420,7 @@ app.post('/api/admin/deriv/reset-ref', requireAdminAuth, async (req, res) => {
 });
 
 // ==========================================
-// 9. STARTUP - V11 + DERIV
+// 9. STARTUP
 // ==========================================
 const PORT = process.env.PORT || 3000;
 initDatabase()
@@ -1403,7 +1428,7 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 - V12: SOL DIP BUY -0.5% + DERIV Up/Down 5 ticks $0.35 fixed 1-at-a-time | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 - V12.1: SOL DIP BUY -0.5% + DERIV Up/Down 5 ticks $0.35 fixed 1-at-a-time | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
