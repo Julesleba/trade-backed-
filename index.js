@@ -943,17 +943,21 @@ function connectDerivPublic() {
     } catch (e) {
       addDerivLog('Subscribe fail: ' + e.message);
     }
-    // V14.3 KEEPALIVE: ping every 30s so Deriv does NOT close with 1006
+    // V14.3 KEEPALIVE: JSON ping every 25s so Deriv does NOT close with 1006
     if (derivPublicWs._keepalive) clearInterval(derivPublicWs._keepalive);
     derivPublicWs._keepalive = setInterval(() => {
       try {
-        if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) derivPublicWs.ping();
+        if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) {
+          derivPublicWs.send(JSON.stringify({ ping: 1, req_id: 999 }));
+          try { derivPublicWs.ping(); } catch {}
+        }
       } catch {}
-    }, 30000);
+    }, 25000);
   });
   derivPublicWs.on('message', async (data) => {
     let msg;
     try { msg = JSON.parse(data.toString()); } catch { return; }
+    if (msg.msg_type === 'ping' || msg.msg_type === 'pong') return;
     if (msg.msg_type === 'tick' && msg.tick) {
       const sym = msg.tick.symbol || msg.echo_req?.ticks || 'R_100';
       if (sym !== 'R_100') return;
@@ -1529,59 +1533,63 @@ app.post('/api/admin/panic-sell', requireAdminAuth, async (req, res) => {
 app.post('/api/admin/force-clear', requireAdminAuth, async (req, res) => {
   try {
     if (!state.inPosition) return res.status(400).json({ error: 'No open position to clear.' });
-    const price = await fetchLivePrice();
-    addLog(`FORCE CLEAR pressed - Clearing stuck position at ~$${price.toFixed(4)} without Binance order (dust / NOTIONAL fix)`);
+    const price = await fetchLivePrice(); state.lastPrice = price;
     await clearStuckPosition(price, 'MANUAL_FORCE_CLEAR');
-    res.json({ message: 'Stuck position force-cleared. Bot is now FREE.', referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice });
+    res.json({ message: 'Position force-cleared', exitPrice: price });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/admin/deriv/pause', requireAdminAuth, async (req, res) => {
+app.post('/api/admin/deriv-pause', requireAdminAuth, async (req, res) => {
   deriv.isRunning = false;
-  addDerivLog('Deriv PAUSED');
+  addLog('[DERIV R_100] Deriv PAUSED via Admin.');
   await saveDerivToDb();
   res.json({ message: 'Deriv paused' });
 });
 
-app.post('/api/admin/deriv/resume', requireAdminAuth, async (req, res) => {
+app.post('/api/admin/deriv-resume', requireAdminAuth, async (req, res) => {
   deriv.isRunning = true;
   deriv.cooldownUntil = null;
-  addDerivLog('Deriv RESUMED');
+  addLog('[DERIV R_100] Deriv RESUMED via Admin.');
   await saveDerivToDb();
   res.json({ message: 'Deriv resumed' });
 });
 
 app.post('/api/admin/deriv/reset-ref', requireAdminAuth, async (req, res) => {
-  if (deriv.inTrade) return res.status(400).json({ error: 'In Deriv trade - wait' });
-  deriv.referencePrice = deriv.lastPrice;
-  deriv.lastSignal = `Ref reset $${deriv.lastPrice}`;
-  await saveDerivToDb();
-  res.json({ message: 'Deriv ref reset', referencePrice: deriv.referencePrice });
+  try {
+    if (deriv.inTrade) return res.status(400).json({ error: 'Cannot reset Deriv Ref while in trade.' });
+    if (!deriv.lastPrice) return res.status(400).json({ error: 'No Deriv price yet.' });
+    deriv.referencePrice = deriv.lastPrice;
+    await saveDerivToDb();
+    res.json({ message: 'Deriv Ref reset', referencePrice: deriv.referencePrice });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/admin/deriv/test-price', requireAdminAuth, async (req, res) => {
-  res.json({ message: 'Deriv price via Public WS', price: deriv.lastPrice, connected: deriv.connected, symbol: DEFAULTS.DERIV_SYMBOL, lastPollError: deriv.lastPollError });
+  res.json({ message: 'Deriv price via Public WS', lastPrice: deriv.lastPrice, connected: deriv.connected });
 });
 
 // ==========================================
-// 9. STARTUP
+// 9. START SERVER
 // ==========================================
 const PORT = process.env.PORT || 3000;
+
 initDatabase()
   .then(() => console.log('Neon DB connected'))
-  .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
+  .catch((e) => console.error('Neon DB connect error:', e.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.3 Public WS + REST + Keepalive - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
+      addLog(`Server started on port ${PORT} (BINANCE_TESTNET) + DERIV DEMO R_100 V14.3 Public WS + REST + Keepalive - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
       await syncBinanceTime();
+      const { dateStr } = getLagosTimeInfo();
+      if (state.currentDate !== dateStr) await resetDailyStats(dateStr);
+      if (deriv.currentDate !== dateStr) await resetDerivDaily(dateStr);
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
-      setInterval(syncBinanceTime, 60 * 60 * 1000);
       if (DERIV_TOKEN) {
-        addDerivLog(`V14.3 started. Price via Public WS + Ping 30s, Trade via REST. AppID: ${DERIV_APP_ID || '(missing - set UUID)'} Account: ${DERIV_ACCOUNT_ID || '(missing - set DERIV_ACCOUNT_ID)'}`);
+        addDerivLog(`V14.3 started. Price via Public WS + Ping 30s, Trade via REST. AppID: ${DERIV_APP_ID} Account: ${DERIV_ACCOUNT_ID}`);
         connectDerivPublic();
       } else {
-        addDerivLog('No DERIV_TOKEN - Deriv disabled.');
+        addDerivLog('DERIV_TOKEN missing - Deriv disabled');
       }
     });
   });
