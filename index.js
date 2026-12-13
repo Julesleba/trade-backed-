@@ -4,7 +4,6 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
-
 dotenv.config();
 
 const { Pool } = pg;
