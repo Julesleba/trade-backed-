@@ -20,10 +20,10 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS - V14.4 LEGACY WS + JSON PING
+// 1. STRATEGY DEFAULTS - V14.3 WS + KEEPALIVE
 // SOL V11 UNCHANGED + SOL TRACKING UNCHANGED
 // DERIV: R_100 Up/Down 5 ticks + DIP -0.5% / +0.5% + STAKE $0.35 FIXED + 1 AT A TIME
-// DERIV PRICE: Legacy WS ws.derivws.com/websockets/v3?app_id=1089 (PRICE ONLY) + JSON Ping 25s
+// DERIV PRICE: Persistent Public WS api.derivws.com + Ping 30s - NO AppID needed for price
 // DERIV TRADE: REST bulk-purchase contract_parameters + accounts + Deriv-App-ID UUID only
 // DERIV RESULTS: Balance-diff tracking - balance before -> wait 15s -> balance after
 // ==========================================
@@ -67,8 +67,8 @@ const DERIV_MODE = (process.env.DERIV_MODE || 'demo').toLowerCase();
 const DERIV_APP_ID = process.env.DERIV_APP_ID || '';
 const DERIV_ACCOUNT_ID = process.env.DERIV_ACCOUNT_ID || '';
 const DERIV_REST_BASE = (process.env.DERIV_REST_BASE || 'https://api.derivws.com').replace(/\/+$/, '');
-// V14.4 FIX: Legacy WS for PRICE ONLY - 1089 is OK here, UUID is ONLY for REST trade
-const DERIV_PUBLIC_WS_URL = 'wss://ws.derivws.com/websockets/v3?app_id=1089';
+// V14.3 FIX: New public WS, NO AppID in URL - this is the one that connected before
+const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 
 // ==========================================
 // 2. NEON DB & BINANCE SPOT CONFIG
@@ -204,7 +204,6 @@ let deriv = {
   lastPollAt: null,
   lastPollError: null,
   pollCount: 0,
-  _loggedFirstMsg: false,
 };
 
 function calcDailyLossFromAmount(amountUsdt) {
@@ -304,7 +303,6 @@ async function initDatabase() {
       connected: false,
       referencePrice: null,
       cooldownUntil: null,
-      _loggedFirstMsg: false,
     };
   } else {
     await saveDerivToDb();
@@ -325,7 +323,7 @@ async function saveStateToDb() {
 
 async function saveDerivToDb() {
   try {
-    const copy = { ...deriv, priceHistory: [], _loggedFirstMsg: false };
+    const copy = { ...deriv, priceHistory: [] };
     await db.query(
       `INSERT INTO deriv_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW())
        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();`,
@@ -923,14 +921,14 @@ async function executeMarketSell(currentPrice, reason) {
 }
 
 // ==========================================
-// 6b. DERIV ENGINE - V14.4 LEGACY WS + JSON PING + BALANCE-DIFF
+// 6b. DERIV ENGINE - V14.3 PERSISTENT WS + KEEPALIVE + BALANCE-DIFF
 // ==========================================
 let derivPublicWs = null;
 let derivPublicReconnect = null;
 
 function connectDerivPublic() {
   if (derivPublicWs && (derivPublicWs.readyState === WebSocket.OPEN || derivPublicWs.readyState === WebSocket.CONNECTING)) return;
-  addDerivLog(`Connecting public price WS: ${DERIV_PUBLIC_WS_URL} (price only, app_id 1089)`);
+  addDerivLog(`Connecting public price WS: ${DERIV_PUBLIC_WS_URL} (no auth, no AppID)`);
   try {
     derivPublicWs = new WebSocket(DERIV_PUBLIC_WS_URL);
   } catch (e) {
@@ -945,29 +943,22 @@ function connectDerivPublic() {
     } catch (e) {
       addDerivLog('Subscribe fail: ' + e.message);
     }
-    // V14.4 KEEPALIVE: JSON ping every 25s - Deriv gateway needs this, not just ws.ping()
+    // V14.3 KEEPALIVE: ping every 30s so Deriv does NOT close with 1006
     if (derivPublicWs._keepalive) clearInterval(derivPublicWs._keepalive);
     derivPublicWs._keepalive = setInterval(() => {
       try {
-        if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) {
-          derivPublicWs.send(JSON.stringify({ ping: 1, req_id: 999 }));
-          try { derivPublicWs.ping(); } catch {}
-        }
+        if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) derivPublicWs.ping();
       } catch {}
-    }, 25000);
+    }, 30000);
   });
   derivPublicWs.on('message', async (data) => {
     let msg;
     try { msg = JSON.parse(data.toString()); } catch { return; }
-    if (!deriv._loggedFirstMsg) {
-      deriv._loggedFirstMsg = true;
-      addDerivLog(`First WS msg: ${JSON.stringify(msg).slice(0, 200)}`);
-    }
-    if (msg.msg_type === 'ping' || msg.msg_type === 'pong') return;
     if (msg.msg_type === 'tick' && msg.tick) {
       const sym = msg.tick.symbol || msg.echo_req?.ticks || 'R_100';
       if (sym !== 'R_100') return;
       const price = Number(msg.tick.quote);
+      // V14.3 FIX: was 500, now 100
       if (!Number.isFinite(price) || price < 100 || price > 10000) return;
       deriv.pollCount += 1;
       deriv.lastPollAt = Date.now();
@@ -1200,6 +1191,7 @@ async function derivPlaceTrade(contractType, tickPrice) {
 
 async function onDerivPrice(price) {
   if (!Number.isFinite(price) || price <= 0) return;
+  // V14.3 FIX: was 500, now 100
   if (price < 100 || price > 10000) return;
   deriv.lastPrice = price;
   deriv.lastTickAt = Date.now();
@@ -1214,7 +1206,7 @@ async function onDerivPrice(price) {
   if (deriv.consecutiveLosses >= DEFAULTS.DERIV_MAX_CONSEC_LOSSES) return;
   if (!deriv.referencePrice) {
     deriv.referencePrice = price;
-    deriv.lastSignal = `Ref set $${price} (Legacy WS R_100 only)`;
+    deriv.lastSignal = `Ref set $${price} (Public WS R_100 only)`;
     await saveDerivToDb();
     return;
   }
@@ -1337,11 +1329,11 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL + Deriv R_100 Bot - V14.4 Legacy WS + JSON Ping + TRACKING BOTH',
+    service: 'SOL + Deriv R_100 Bot - V14.3 WS + KEEPALIVE + TRACKING BOTH',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     derivMode: DERIV_MODE,
     derivSymbol: DEFAULTS.DERIV_SYMBOL,
-    derivTransport: 'Price: Legacy WS R_100 only + JSON Ping 25s | Trade: REST bulk-purchase contract_parameters | Results: Balance-diff',
+    derivTransport: 'Price: Public WS R_100 only + Ping 30s | Trade: REST bulk-purchase contract_parameters | Results: Balance-diff',
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
     lastPrice: state.lastPrice,
@@ -1427,7 +1419,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
       dailyReport, derivDailyReport, weeklyReport, trades, logs: state.logs,
       deriv: {
         enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE,
-        transport: 'Price: Legacy WS R_100 only + JSON Ping 25s | Trade: REST bulk-purchase | Results: Balance-diff',
+        transport: 'Price: Public WS R_100 only + Ping 30s | Trade: REST bulk-purchase | Results: Balance-diff',
         pollCount: deriv.pollCount,
         lastPollAt: deriv.lastPollAt,
         lastPollError: deriv.lastPollError,
@@ -1568,7 +1560,7 @@ app.post('/api/admin/deriv/reset-ref', requireAdminAuth, async (req, res) => {
 });
 
 app.post('/api/admin/deriv/test-price', requireAdminAuth, async (req, res) => {
-  res.json({ message: 'Deriv price via Legacy WS 1089', price: deriv.lastPrice, connected: deriv.connected, symbol: DEFAULTS.DERIV_SYMBOL, lastPollError: deriv.lastPollError });
+  res.json({ message: 'Deriv price via Public WS', price: deriv.lastPrice, connected: deriv.connected, symbol: DEFAULTS.DERIV_SYMBOL, lastPollError: deriv.lastPollError });
 });
 
 // ==========================================
@@ -1580,13 +1572,13 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.4 Legacy WS + REST + JSON Ping - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.3 Public WS + REST + Keepalive - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
       setInterval(syncBinanceTime, 60 * 60 * 1000);
       if (DERIV_TOKEN) {
-        addDerivLog(`V14.4 started. Price via Legacy WS 1089 + JSON Ping 25s, Trade via REST UUID. AppID: ${DERIV_APP_ID || '(missing - set UUID)'} Account: ${DERIV_ACCOUNT_ID || '(missing - set DERIV_ACCOUNT_ID)'}`);
+        addDerivLog(`V14.3 started. Price via Public WS + Ping 30s, Trade via REST. AppID: ${DERIV_APP_ID || '(missing - set UUID)'} Account: ${DERIV_ACCOUNT_ID || '(missing - set DERIV_ACCOUNT_ID)'}`);
         connectDerivPublic();
       } else {
         addDerivLog('No DERIV_TOKEN - Deriv disabled.');
