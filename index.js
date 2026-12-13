@@ -20,11 +20,11 @@ app.use(
 );
 
 // ==========================================
-// 1. STRATEGY DEFAULTS - V14.2 FIXED + REST POLLING
+// 1. STRATEGY DEFAULTS - V14.3 WS + KEEPALIVE
 // SOL V11 UNCHANGED + SOL TRACKING UNCHANGED
 // DERIV: R_100 Up/Down 5 ticks + DIP -0.5% / +0.5% + STAKE $0.35 FIXED + 1 AT A TIME
-// DERIV PRICE: REST POLLING every 2s - NO persistent WS, NO 1006
-// DERIV TRADE: REST bulk-purchase contract_parameters + accounts + Deriv-App-ID only
+// DERIV PRICE: Persistent Public WS api.derivws.com + Ping 30s - NO AppID needed for price
+// DERIV TRADE: REST bulk-purchase contract_parameters + accounts + Deriv-App-ID UUID only
 // DERIV RESULTS: Balance-diff tracking - balance before -> wait 15s -> balance after
 // ==========================================
 const DEFAULTS = {
@@ -67,8 +67,8 @@ const DERIV_MODE = (process.env.DERIV_MODE || 'demo').toLowerCase();
 const DERIV_APP_ID = process.env.DERIV_APP_ID || '';
 const DERIV_ACCOUNT_ID = process.env.DERIV_ACCOUNT_ID || '';
 const DERIV_REST_BASE = (process.env.DERIV_REST_BASE || 'https://api.derivws.com').replace(/\/+$/, '');
-// V14.2 - Polling WS, short-lived only, no persistent connection
-const DERIV_POLL_WS_URL = `wss://ws.derivws.com/websockets/v3?app_id=${DERIV_APP_ID || '1089'}`;
+// V14.3 FIX: New public WS, NO AppID in URL - this is the one that connected before
+const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 
 // ==========================================
 // 2. NEON DB & BINANCE SPOT CONFIG
@@ -921,108 +921,77 @@ async function executeMarketSell(currentPrice, reason) {
 }
 
 // ==========================================
-// 6b. DERIV ENGINE - V14.2 REST POLLING + BALANCE-DIFF TRACKING
+// 6b. DERIV ENGINE - V14.3 PERSISTENT WS + KEEPALIVE + BALANCE-DIFF
 // ==========================================
-let derivPolling = false;
-let derivPollTimer = null;
-let derivPollingInFlight = false;
+let derivPublicWs = null;
+let derivPublicReconnect = null;
 
-// V14.2: One price poll = open short WS, ask ticks_history, get last price, close. No persistent WS.
-function derivFetchOnePrice() {
-  return new Promise((resolve) => {
-    let done = false;
-    let ws = null;
-    const timeout = setTimeout(() => {
-      if (!done) {
-        done = true;
-        try { ws?.close(); } catch {}
-        resolve(null);
-      }
-    }, 5000);
+function connectDerivPublic() {
+  if (derivPublicWs && (derivPublicWs.readyState === WebSocket.OPEN || derivPublicWs.readyState === WebSocket.CONNECTING)) return;
+  addDerivLog(`Connecting public price WS: ${DERIV_PUBLIC_WS_URL} (no auth, no AppID)`);
+  try {
+    derivPublicWs = new WebSocket(DERIV_PUBLIC_WS_URL);
+  } catch (e) {
+    addDerivLog('Public WS create fail: ' + e.message);
+    schedulePublicReconnect();
+    return;
+  }
+  derivPublicWs.on('open', () => {
+    addDerivLog(`Public WS open - subscribing R_100 ticks ONLY`);
     try {
-      ws = new WebSocket(DERIV_POLL_WS_URL);
-      ws.on('open', () => {
-        try {
-          ws.send(JSON.stringify({ ticks_history: 'R_100', count: 1, end: 'latest', style: 'ticks', req_id: 999 }));
-        } catch {
-          clearTimeout(timeout);
-          if (!done) { done = true; resolve(null); }
-        }
-      });
-      ws.on('message', (data) => {
-        try {
-          const msg = JSON.parse(data.toString());
-          if (msg.msg_type === 'history' && Array.isArray(msg.history?.prices) && msg.history.prices.length) {
-            const p = Number(msg.history.prices[msg.history.prices.length - 1]);
-            if (Number.isFinite(p) && p >= 500 && p <= 10000) {
-              if (!done) {
-                done = true;
-                clearTimeout(timeout);
-                try { ws.close(); } catch {}
-                resolve(p);
-                return;
-              }
-            }
-          }
-          if (msg.msg_type === 'tick' && msg.tick) {
-            const p = Number(msg.tick.quote);
-            if (Number.isFinite(p) && p >= 500 && p <= 10000) {
-              if (!done) {
-                done = true;
-                clearTimeout(timeout);
-                try { ws.close(); } catch {}
-                resolve(p);
-                return;
-              }
-            }
-          }
-          if (msg.error) {
-            if (!done) { done = true; clearTimeout(timeout); try { ws.close(); } catch {} resolve(null); }
-          }
-        } catch {}
-      });
-      ws.on('error', () => {
-        if (!done) { done = true; clearTimeout(timeout); resolve(null); }
-      });
-      ws.on('close', () => {
-        if (!done) { done = true; clearTimeout(timeout); resolve(null); }
-      });
-    } catch {
-      clearTimeout(timeout);
-      if (!done) { done = true; resolve(null); }
+      derivPublicWs.send(JSON.stringify({ ticks: 'R_100', subscribe: 1, req_id: 1 }));
+    } catch (e) {
+      addDerivLog('Subscribe fail: ' + e.message);
     }
+    // V14.3 KEEPALIVE: ping every 30s so Deriv does NOT close with 1006
+    if (derivPublicWs._keepalive) clearInterval(derivPublicWs._keepalive);
+    derivPublicWs._keepalive = setInterval(() => {
+      try {
+        if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) derivPublicWs.ping();
+      } catch {}
+    }, 30000);
+  });
+  derivPublicWs.on('message', async (data) => {
+    let msg;
+    try { msg = JSON.parse(data.toString()); } catch { return; }
+    if (msg.msg_type === 'tick' && msg.tick) {
+      const sym = msg.tick.symbol || msg.echo_req?.ticks || 'R_100';
+      if (sym !== 'R_100') return;
+      const price = Number(msg.tick.quote);
+      // V14.3 FIX: was 500, now 100
+      if (!Number.isFinite(price) || price < 100 || price > 10000) return;
+      deriv.pollCount += 1;
+      deriv.lastPollAt = Date.now();
+      deriv.lastPollError = null;
+      deriv.connected = true;
+      await onDerivPrice(price);
+    }
+    if (msg.error) {
+      addDerivLog(`Public WS error: ${msg.error.code} - ${msg.error.message}`);
+    }
+  });
+  derivPublicWs.on('close', (code, reason) => {
+    if (derivPublicWs && derivPublicWs._keepalive) {
+      clearInterval(derivPublicWs._keepalive);
+      derivPublicWs._keepalive = null;
+    }
+    deriv.connected = false;
+    derivPublicWs = null;
+    addDerivLog(`Public WS closed code:${code} reason:${String(reason).slice(0, 100)} - reconnect in 10s`);
+    schedulePublicReconnect(10000);
+  });
+  derivPublicWs.on('error', (err) => {
+    addDerivLog(`Public WS error: ${err.message}`);
   });
 }
 
-async function derivPollOnce() {
-  if (derivPollingInFlight) return;
-  derivPollingInFlight = true;
-  try {
-    const price = await derivFetchOnePrice();
-    deriv.lastPollAt = Date.now();
-    if (price === null) {
-      deriv.lastPollError = 'Poll timeout / no price';
-      deriv.connected = false;
-      return;
-    }
-    deriv.pollCount += 1;
-    deriv.lastPollError = null;
-    deriv.connected = true;
-    await onDerivPrice(price);
-  } catch (e) {
-    deriv.lastPollError = e.message;
-    deriv.connected = false;
-  } finally {
-    derivPollingInFlight = false;
-  }
-}
-
-function startDerivPolling() {
-  if (derivPolling) return;
-  derivPolling = true;
-  addDerivLog(`V14.2 started. Price via REST POLLING every ${DEFAULTS.DERIV_POLL_MS}ms - NO persistent WS, NO 1006. Trade via REST bulk-purchase.`);
-  derivPollOnce();
-  derivPollTimer = setInterval(() => { derivPollOnce(); }, DEFAULTS.DERIV_POLL_MS);
+function schedulePublicReconnect(delay = 10000) {
+  if (derivPublicReconnect) return;
+  derivPublicReconnect = setTimeout(() => {
+    derivPublicReconnect = null;
+    derivPublicWs = null;
+    connectDerivPublic();
+  }, delay);
 }
 
 // ---- DERIV BALANCE FOR RESULTS TRACKING ----
@@ -1085,7 +1054,7 @@ async function derivFetchBalance() {
 }
 
 async function derivRestBuy(contractType, tickPrice) {
-  if (!DERIV_ACCOUNT_ID) throw new Error('Missing DERIV_ACCOUNT_ID env - set your VRTC demo account id');
+  if (!DERIV_ACCOUNT_ID) throw new Error('Missing DERIV_ACCOUNT_ID env');
   if (!DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN env');
   if (!DERIV_APP_ID) throw new Error('Missing DERIV_APP_ID env - set UUID from developers.deriv.com');
   const modePath = DERIV_MODE === 'live' ? 'real' : 'demo';
@@ -1222,7 +1191,8 @@ async function derivPlaceTrade(contractType, tickPrice) {
 
 async function onDerivPrice(price) {
   if (!Number.isFinite(price) || price <= 0) return;
-  if (price < 500 || price > 10000) return;
+  // V14.3 FIX: was 500, now 100
+  if (price < 100 || price > 10000) return;
   deriv.lastPrice = price;
   deriv.lastTickAt = Date.now();
   deriv.priceHistory.push(price);
@@ -1236,7 +1206,7 @@ async function onDerivPrice(price) {
   if (deriv.consecutiveLosses >= DEFAULTS.DERIV_MAX_CONSEC_LOSSES) return;
   if (!deriv.referencePrice) {
     deriv.referencePrice = price;
-    deriv.lastSignal = `Ref set $${price} (REST POLLING R_100 only)`;
+    deriv.lastSignal = `Ref set $${price} (Public WS R_100 only)`;
     await saveDerivToDb();
     return;
   }
@@ -1359,11 +1329,11 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL + Deriv R_100 Bot - V14.2 REST POLLING + TRACKING BOTH',
+    service: 'SOL + Deriv R_100 Bot - V14.3 WS + KEEPALIVE + TRACKING BOTH',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     derivMode: DERIV_MODE,
     derivSymbol: DEFAULTS.DERIV_SYMBOL,
-    derivTransport: 'Price: REST POLLING R_100 only | Trade: REST bulk-purchase contract_parameters | Results: Balance-diff',
+    derivTransport: 'Price: Public WS R_100 only + Ping 30s | Trade: REST bulk-purchase contract_parameters | Results: Balance-diff',
     status: state.isRunning ? 'RUNNING' : 'PAUSED',
     dateWAT: state.currentDate,
     lastPrice: state.lastPrice,
@@ -1449,7 +1419,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
       dailyReport, derivDailyReport, weeklyReport, trades, logs: state.logs,
       deriv: {
         enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE,
-        transport: 'Price: REST POLLING R_100 only | Trade: REST bulk-purchase | Results: Balance-diff',
+        transport: 'Price: Public WS R_100 only + Ping 30s | Trade: REST bulk-purchase | Results: Balance-diff',
         pollCount: deriv.pollCount,
         lastPollAt: deriv.lastPollAt,
         lastPollError: deriv.lastPollError,
@@ -1590,7 +1560,7 @@ app.post('/api/admin/deriv/reset-ref', requireAdminAuth, async (req, res) => {
 });
 
 app.post('/api/admin/deriv/test-price', requireAdminAuth, async (req, res) => {
-  res.json({ message: 'Deriv price via REST POLLING', price: deriv.lastPrice, connected: deriv.connected, symbol: DEFAULTS.DERIV_SYMBOL, lastPollError: deriv.lastPollError, pollCount: deriv.pollCount });
+  res.json({ message: 'Deriv price via Public WS', price: deriv.lastPrice, connected: deriv.connected, symbol: DEFAULTS.DERIV_SYMBOL, lastPollError: deriv.lastPollError });
 });
 
 // ==========================================
@@ -1602,14 +1572,14 @@ initDatabase()
   .catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message))
   .finally(() => {
     app.listen(PORT, async () => {
-      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.2 REST POLLING + TRACKING - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
+      addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.3 Public WS + REST + Keepalive - SOL DIP BUY -0.5% (30s) + DERIV Up/Down 5 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
       await syncBinanceTime();
       runTradingCycle();
       setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
       setInterval(syncBinanceTime, 60 * 60 * 1000);
       if (DERIV_TOKEN) {
-        addDerivLog(`V14.2 started. Price via REST POLLING R_100 only, Trade via REST contract_parameters. AppID: ${DERIV_APP_ID || '(missing - set UUID)'} Account: ${DERIV_ACCOUNT_ID || '(missing - set DERIV_ACCOUNT_ID)'}`);
-        startDerivPolling();
+        addDerivLog(`V14.3 started. Price via Public WS + Ping 30s, Trade via REST. AppID: ${DERIV_APP_ID || '(missing - set UUID)'} Account: ${DERIV_ACCOUNT_ID || '(missing - set DERIV_ACCOUNT_ID)'}`);
+        connectDerivPublic();
       } else {
         addDerivLog('No DERIV_TOKEN - Deriv disabled.');
       }
