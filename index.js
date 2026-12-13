@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
+
 dotenv.config();
 
 const { Pool } = pg;
@@ -55,7 +56,7 @@ const DEFAULTS = {
   DERIV_STAKE: Number(process.env.DERIV_STAKE || 0.35),
   DERIV_STREAK: 3,
   DERIV_EMA_PERIOD: 20,
-  DERIV_MIN_MOVE: 1.5,
+  DERIV_MIN_MOVE: 0.5,
   DERIV_POST_TRADE_WAIT_MS: 15000,
   DERIV_DURATION: 3,
   DERIV_DURATION_UNIT: 't',
@@ -1267,10 +1268,10 @@ async function onDerivPrice(price) {
   }
   // REVERSAL LOGIC: 3 UP -> PUT (BUY DOWN), 3 DOWN -> CALL (BUY UP)
   if (allUp) {
-    deriv.lastSignal = `REVERSAL STREAK UP x3 | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= 1.5 -> BUY DOWN (PUT) 3 ticks`;
+    deriv.lastSignal = `REVERSAL STREAK UP x3 | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= 0.5 -> BUY DOWN (PUT) 3 ticks`;
     await derivPlaceTrade('PUT', price);
   } else if (allDown) {
-    deriv.lastSignal = `REVERSAL STREAK DOWN x3 | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= 1.5 -> BUY UP (CALL) 3 ticks`;
+    deriv.lastSignal = `REVERSAL STREAK DOWN x3 | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= 0.5 -> BUY UP (CALL) 3 ticks`;
     await derivPlaceTrade('CALL', price);
   }
 }
@@ -1473,7 +1474,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         lastPrice: deriv.lastPrice, ema20: null, referencePrice: deriv.referencePrice, inTrade: deriv.inTrade,
         currentType: deriv.currentType, currentContractId: deriv.currentContractId,
         stake: DEFAULTS.DERIV_STAKE, duration: '3 ticks', signal: deriv.lastSignal, lastResult: deriv.lastResult,
-        strategy: 'STREAK 3 REVERSAL + MOVE >= 1.5 - NO EMA',
+        strategy: 'STREAK 3 REVERSAL + MOVE >= 0.5 - NO EMA',
         streak: DEFAULTS.DERIV_STREAK, emaPeriod: null, minMove: DEFAULTS.DERIV_MIN_MOVE,
         tradesToday: deriv.tradesToday, winsToday: deriv.winsToday, lossesToday: deriv.lossesToday,
         consecutiveLosses: deriv.consecutiveLosses, dailyPnl: deriv.dailyPnl, cooldownUntil: deriv.cooldownUntil,
@@ -1534,79 +1535,60 @@ app.post('/api/admin/resume', requireAdminAuth, async (req, res) => {
   res.json({ message: 'Bot resumed (SOL + Deriv)', status: 'RUNNING' });
 });
 
-app.post('/api/admin/deriv/pause', requireAdminAuth, async (req, res) => {
-  deriv.isRunning = false;
-  addDerivLog('DERIV PAUSED via admin.');
-  await saveDerivToDb();
-  res.json({ message: 'Deriv paused', status: 'PAUSED' });
-});
-
-app.post('/api/admin/deriv/resume', requireAdminAuth, async (req, res) => {
-  deriv.isRunning = true;
-  deriv.cooldownUntil = null;
-  deriv.consecutiveLosses = 0;
-  addDerivLog('DERIV RESUMED via admin.');
-  await saveDerivToDb();
-  res.json({ message: 'Deriv resumed', status: 'RUNNING' });
-});
-
 app.post('/api/admin/buy', requireAdminAuth, async (req, res) => {
   try {
-    if (!state.isRunning) return res.status(400).json({ error: 'Bot is paused. Resume first.' });
     if (state.inPosition) return res.status(400).json({ error: 'Already in position.' });
     const livePrice = await fetchLivePrice();
+    state.lastPrice = livePrice;
     const floorGuard = getFloorGuard(livePrice);
     if (floorGuard.blocked) return res.status(400).json({ error: floorGuard.reason });
     await executeMarketBuy(livePrice, 'MANUAL');
     res.json({ message: 'Manual buy executed', entryPrice: state.entryPrice, qty: state.purchasedQty });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { addLog(`MANUAL BUY failed: ${err.message}`); res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/admin/sell', requireAdminAuth, async (req, res) => {
   try {
-    if (!state.inPosition) return res.status(400).json({ error: 'No position to sell.' });
+    if (!state.inPosition) return res.status(400).json({ error: 'Not in position.' });
     const livePrice = await fetchLivePrice();
+    state.lastPrice = livePrice;
     await executeMarketSell(livePrice, 'MANUAL_SELL');
-    res.json({ message: 'Manual sell executed', exitPrice: livePrice });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+    res.json({ message: 'Manual sell executed', dailyPnlUsdt: state.dailyPnlUsdt });
+  } catch (err) { addLog(`MANUAL SELL failed: ${err.message}`); res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/admin/reset-daily', requireAdminAuth, async (req, res) => {
-  try {
-    const { dateStr } = getLagosTimeInfo();
-    await resetDailyStats(dateStr);
-    await resetDerivDaily(dateStr);
-    res.json({ message: `Daily stats reset for ${dateStr} (SOL + Deriv).` });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+app.post('/api/admin/deriv/pause', requireAdminAuth, async (req, res) => {
+  deriv.isRunning = false;
+  await saveDerivToDb();
+  res.json({ message: 'Deriv paused' });
 });
 
-app.post('/api/admin/deriv/reset-daily', requireAdminAuth, async (req, res) => {
-  try {
-    const { dateStr } = getLagosTimeInfo();
-    await resetDerivDaily(dateStr);
-    res.json({ message: `Deriv daily stats reset for ${dateStr}.` });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+app.post('/api/admin/deriv/resume', requireAdminAuth, async (req, res) => {
+  deriv.isRunning = true;
+  await saveDerivToDb();
+  res.json({ message: 'Deriv resumed' });
 });
 
 // ==========================================
-// 9. SERVER + START
+// 9. START SERVER
 // ==========================================
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', async () => {
-  console.log(`Server running on port ${PORT} | SOL + Deriv R_100 - V14.5 STREAK 3 REVERSAL + 3 TICKS`);
+const PORT = process.env.PORT || 10000;
+async function start() {
   try {
     await initDatabase();
+    await syncBinanceTime();
     const { dateStr } = getLagosTimeInfo();
     if (state.currentDate !== dateStr) await resetDailyStats(dateStr);
     if (deriv.currentDate !== dateStr) await resetDerivDaily(dateStr);
-    await syncBinanceTime();
+    app.listen(PORT, '0.0.0.0', () => {
+      addLog(`Server running on port ${PORT} | ${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'} | Deriv ${DERIV_MODE} R_100 Streak 3 Reversal + Move >= 0.5 + 3 ticks`);
+    });
+    setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
+    runTradingCycle();
     connectDerivPublic();
-    setInterval(async () => {
-      await runTradingCycle();
-    }, DEFAULTS.POLL_INTERVAL_MS);
-    // Run one SOL cycle immediately
-    await runTradingCycle();
   } catch (err) {
-    console.error('Startup failed:', err.message);
+    console.error('Startup failed:', err);
+    process.exit(1);
   }
-});
+}
+start();
