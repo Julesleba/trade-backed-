@@ -4,7 +4,6 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import pg from 'pg';
 import WebSocket from 'ws';
-
 dotenv.config();
 
 const { Pool } = pg;
@@ -18,15 +17,15 @@ app.use(
     methods: ['GET', 'POST', 'OPTIONS'],
   })
 );
-
 // ==========================================
-// 1. STRATEGY DEFAULTS - V14.5 DERIV FIXED
+// 1. STRATEGY DEFAULTS - V14.6 DERIV FIXED
 // SOL V11 UNCHANGED + SOL TRACKING UNCHANGED
-// DERIV: R_100 STREAK 3 REVERSAL + DURATION 3 ticks + STAKE $0.35 FIXED + 1 AT A TIME
+// DERIV: R_100 STREAK 3 + CONFIRMATION TICK REVERSAL + DURATION 3 ticks + STAKE $0.35 FIXED + 1 AT A TIME
 // DERIV PRICE: Persistent Public WS api.derivws.com + Ping 30s - NO AppID needed for price
 // DERIV TRADE: REST bulk-purchase contract_parameters + accounts + Deriv-App-ID UUID only
 // DERIV RESULTS: Contract profit first, balance-diff as backup
 // DERIV AFTER TRADE: Clear tick history + Wait 15s before scanning again - EMA REMOVED
+// DERIV DAILY LOSS: -1.20
 // ==========================================
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT',
@@ -56,12 +55,12 @@ const DEFAULTS = {
   DERIV_STAKE: Number(process.env.DERIV_STAKE || 0.35),
   DERIV_STREAK: 3,
   DERIV_EMA_PERIOD: 20,
-  DERIV_MIN_MOVE: 0.5,
+  DERIV_MIN_MOVE: 0.8,
   DERIV_POST_TRADE_WAIT_MS: 15000,
   DERIV_DURATION: 3,
   DERIV_DURATION_UNIT: 't',
   DERIV_MAX_CONSEC_LOSSES: 3,
-  DERIV_DAILY_LOSS: 3.50,
+  DERIV_DAILY_LOSS: 1.20,
   DERIV_COOLDOWN_MINUTES: 15,
   DERIV_POLL_MS: Number(process.env.DERIV_POLL_MS || 2000),
 };
@@ -428,7 +427,9 @@ async function getDerivDailyReport(dateStr) {
   const res = await db.query(
     `SELECT COUNT(*)::int AS trades, COALESCE(SUM(pnl),0)::float AS total_pnl,
       COALESCE(SUM(CASE WHEN outcome='WIN' THEN 1 ELSE 0 END),0)::int AS wins,
-      COALESCE(SUM(CASE WHEN outcome='LOSS' THEN 1 ELSE 0 END),0)::int AS losses
+      COALESCE(SUM(CASE WHEN outcome='LOSS' THEN 1 ELSE 0 END),0)::int AS losses,
+      COALESCE(SUM(CASE WHEN pnl>0 THEN pnl ELSE 0 END),0)::float AS gross_win,
+      COALESCE(SUM(CASE WHEN pnl<0 THEN pnl ELSE 0 END),0)::float AS gross_loss
      FROM deriv_trades WHERE trade_date = $1 AND outcome IN ('WIN','LOSS');`,
     [dateStr]
   );
@@ -440,6 +441,8 @@ async function getDerivDailyReport(dateStr) {
     losses: r.losses,
     winRate: r.trades ? Number(((r.wins / r.trades) * 100).toFixed(1)) : 0,
     totalPnl: Number(r.total_pnl.toFixed(4)),
+    grossWin: Number(r.gross_win.toFixed(4)),
+    grossLoss: Number(r.gross_loss.toFixed(4)),
     verdict: r.total_pnl > 0 ? 'WIN DAY' : r.total_pnl < 0 ? 'LOSS DAY' : 'NO TRADES / BREAKEVEN',
   };
 }
@@ -478,6 +481,45 @@ async function getWeeklyReport() {
   };
 }
 
+async function getDerivWeeklyReport() {
+  const res = await db.query(
+    `SELECT trade_date AS date, COUNT(*)::int AS trades,
+      COALESCE(SUM(pnl),0)::float AS total_pnl,
+      COALESCE(SUM(CASE WHEN outcome='WIN' THEN 1 ELSE 0 END),0)::int AS wins,
+      COALESCE(SUM(CASE WHEN outcome='LOSS' THEN 1 ELSE 0 END),0)::int AS losses,
+      COALESCE(SUM(CASE WHEN pnl>0 THEN pnl ELSE 0 END),0)::float AS gross_win,
+      COALESCE(SUM(CASE WHEN pnl<0 THEN pnl ELSE 0 END),0)::float AS gross_loss
+     FROM deriv_trades
+     WHERE trade_date >= TO_CHAR((NOW() AT TIME ZONE 'Africa/Lagos') - INTERVAL '6 days', 'YYYY-MM-DD')
+       AND outcome IN ('WIN','LOSS')
+     GROUP BY trade_date ORDER BY trade_date ASC;`
+  );
+  const days = res.rows.map((d) => ({
+    date: d.date,
+    trades: d.trades,
+    wins: d.wins,
+    losses: d.losses,
+    totalPnl: Number(d.total_pnl.toFixed(4)),
+    grossWin: Number(d.gross_win.toFixed(4)),
+    grossLoss: Number(d.gross_loss.toFixed(4)),
+  }));
+  const totalPnl = days.reduce((a, d) => a + d.totalPnl, 0);
+  const totalTrades = days.reduce((a, d) => a + d.trades, 0);
+  const totalWins = days.reduce((a, d) => a + d.wins, 0);
+  return {
+    period: 'Last 7 Days',
+    days,
+    summary: {
+      totalTrades,
+      totalWins,
+      totalLosses: totalTrades - totalWins,
+      winRate: totalTrades ? Number(((totalWins / totalTrades) * 100).toFixed(1)) : 0,
+      totalPnl: Number(totalPnl.toFixed(4)),
+      verdict: totalPnl > 0 ? 'WIN WEEK' : totalPnl < 0 ? 'LOSS WEEK' : 'BREAKEVEN WEEK',
+    },
+  };
+}
+
 // ==========================================
 // 5. HELPERS
 // ==========================================
@@ -507,7 +549,7 @@ function getRollingAverage(prices) {
   return Number((sum / prices.length).toFixed(4));
 }
 
-// V14.5: EMA REMOVED FOR DERIV - kept as stub for backward compat, always returns null
+// V14.6: EMA REMOVED FOR DERIV - kept as stub for backward compat, always returns null
 function calcDerivEMA20(prices, prevEma) {
   return null;
 }
@@ -600,6 +642,10 @@ async function resetDailyStats(newDateStr) {
       const y = await getDailyReport(state.currentDate);
       addLog(`DAILY REPORT SOL ${y.date} | Trades: ${y.trades} | Wins: ${y.wins} | Losses: ${y.losses} | Total PnL: $${y.totalPnlUsdt} | ${y.verdict}`);
     } catch (e) {}
+    try {
+      const w = await getWeeklyReport();
+      addLog(`WEEKLY REPORT SOL ${w.period} | Trades: ${w.summary.totalTrades} | Wins: ${w.summary.totalWins} | Losses: ${w.summary.totalLosses} | WinRate: ${w.summary.winRate}% | Total PnL: $${w.summary.totalPnlUsdt} | ${w.summary.verdict}`);
+    } catch (e) {}
   }
   state.currentDate = newDateStr;
   state.referencePrice = null;
@@ -622,6 +668,10 @@ async function resetDerivDaily(newDateStr) {
     try {
       const y = await getDerivDailyReport(deriv.currentDate);
       addDerivLog(`DAILY REPORT DERIV ${y.date} | Trades: ${y.trades} | Wins: ${y.wins} | Losses: ${y.losses} | Total PnL: $${y.totalPnl} | ${y.verdict}`);
+    } catch (e) {}
+    try {
+      const w = await getDerivWeeklyReport();
+      addDerivLog(`WEEKLY REPORT DERIV ${w.period} | Trades: ${w.summary.totalTrades} | Wins: ${w.summary.totalWins} | Losses: ${w.summary.totalLosses} | WinRate: ${w.summary.winRate}% | Total PnL: $${w.summary.totalPnl} | ${w.summary.verdict}`);
     } catch (e) {}
   }
   deriv.currentDate = newDateStr;
@@ -934,7 +984,7 @@ async function executeMarketSell(currentPrice, reason) {
 }
 
 // ==========================================
-// 6b. DERIV ENGINE - V14.5 STREAK 3 REVERSAL + 3 TICKS - EMA REMOVED
+// 6b. DERIV ENGINE - V14.6 STREAK 3 + CONFIRMATION + 3 TICKS - EMA REMOVED
 // ==========================================
 let derivPublicWs = null;
 let derivPublicReconnect = null;
@@ -1119,7 +1169,7 @@ function extractContractResult(data) {
   return { id, pnl: Number.isFinite(pnl) ? pnl : null, buyPrice, sellPrice, isSold, raw: c };
 }
 
-// V14.5: After any trade closes -> Clear tick history + Wait 15s - EMA REMOVED
+// V14.6: After any trade closes -> Clear tick history + Wait 15s - EMA REMOVED
 function derivClearAfterTrade() {
   deriv.priceHistory = [];
   deriv.ema20 = null;
@@ -1223,7 +1273,7 @@ async function derivPlaceTrade(contractType, tickPrice) {
   }
 }
 
-// V14.5: STREAK 3 REVERSAL - 3 UP -> BUY DOWN, 3 DOWN -> BUY UP - NO EMA
+// V14.6: STREAK 3 + CONFIRMATION TICK REVERSAL - 3 UP + 1 DOWN -> BUY DOWN, 3 DOWN + 1 UP -> BUY UP - NO EMA
 async function onDerivPrice(price) {
   if (!Number.isFinite(price) || price <= 0) return;
   deriv.lastPrice = price;
@@ -1243,14 +1293,15 @@ async function onDerivPrice(price) {
   if (deriv.cooldownUntil && Date.now() < deriv.cooldownUntil) return;
   if (deriv.dailyPnl <= -Math.abs(DEFAULTS.DERIV_DAILY_LOSS)) return;
   if (deriv.consecutiveLosses >= DEFAULTS.DERIV_MAX_CONSEC_LOSSES) return;
-  if (deriv.priceHistory.length < 4) {
-    deriv.lastSignal = `Building history: ${deriv.priceHistory.length}/4 ticks - waiting`;
+  if (deriv.priceHistory.length < 5) {
+    deriv.lastSignal = `Building history: ${deriv.priceHistory.length}/5 ticks - waiting`;
     return;
   }
-  const h = deriv.priceHistory.slice(-4);
+  const h = deriv.priceHistory.slice(-5);
   const m1 = h[1] - h[0];
   const m2 = h[2] - h[1];
   const m3 = h[3] - h[2];
+  const m4 = h[4] - h[3];
   // FIX: Tolerant streak - allows 1 flat tick (0 move) so duplicates don't kill signal
   const upCount = [m1, m2, m3].filter((m) => m > 0).length;
   const downCount = [m1, m2, m3].filter((m) => m < 0).length;
@@ -1266,12 +1317,20 @@ async function onDerivPrice(price) {
     deriv.lastSignal = `Streak ${allUp ? 'UP' : 'DOWN'} x3 but move ${totalMove.toFixed(2)} < ${DEFAULTS.DERIV_MIN_MOVE} - WAIT (flat)`;
     return;
   }
-  // REVERSAL LOGIC: 3 UP -> PUT (BUY DOWN), 3 DOWN -> CALL (BUY UP)
+  // V14.6 CONFIRMATION: streak must be confirmed by opposite tick
   if (allUp) {
-    deriv.lastSignal = `REVERSAL STREAK UP x3 | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= 0.5 -> BUY DOWN (PUT) 3 ticks`;
+    if (m4 >= 0) {
+      deriv.lastSignal = `Streak UP x3 Move ${totalMove.toFixed(2)} >= ${DEFAULTS.DERIV_MIN_MOVE} but confirm tick ${m4.toFixed(2)} not DOWN - SKIP (no reversal) | ${h.map((p) => p.toFixed(2)).join(' -> ')}`;
+      return;
+    }
+    deriv.lastSignal = `CONFIRMED REVERSAL UP x3 + DOWN | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= ${DEFAULTS.DERIV_MIN_MOVE} -> BUY DOWN (PUT) 3 ticks`;
     await derivPlaceTrade('PUT', price);
   } else if (allDown) {
-    deriv.lastSignal = `REVERSAL STREAK DOWN x3 | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= 0.5 -> BUY UP (CALL) 3 ticks`;
+    if (m4 <= 0) {
+      deriv.lastSignal = `Streak DOWN x3 Move ${totalMove.toFixed(2)} >= ${DEFAULTS.DERIV_MIN_MOVE} but confirm tick ${m4.toFixed(2)} not UP - SKIP (no reversal) | ${h.map((p) => p.toFixed(2)).join(' -> ')}`;
+      return;
+    }
+    deriv.lastSignal = `CONFIRMED REVERSAL DOWN x3 + UP | ${h.map((p) => p.toFixed(2)).join(' -> ')} | Move ${totalMove.toFixed(2)} >= ${DEFAULTS.DERIV_MIN_MOVE} -> BUY UP (CALL) 3 ticks`;
     await derivPlaceTrade('CALL', price);
   }
 }
@@ -1376,7 +1435,7 @@ function requireAdminAuth(req, res, next) {
 
 app.get('/', (req, res) => {
   res.json({
-    service: 'SOL + Deriv R_100 Bot - V14.5 STREAK 3 REVERSAL + 3 TICKS + TRACKING BOTH',
+    service: 'SOL + Deriv R_100 Bot - V14.6 STREAK 3 + CONFIRMATION + 3 TICKS + TRACKING BOTH',
     network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE',
     derivMode: DERIV_MODE,
     derivSymbol: DEFAULTS.DERIV_SYMBOL,
@@ -1398,6 +1457,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
     const dailyReport = state.currentDate ? await getDailyReport(state.currentDate) : null;
     const derivDailyReport = deriv.currentDate ? await getDerivDailyReport(deriv.currentDate) : null;
     const weeklyReport = await getWeeklyReport();
+    const derivWeeklyReport = await getDerivWeeklyReport();
     const liveProfit = calcLiveProfit();
     const accountBalance = await getRealAccountBalance();
     const trailing = getHardSellInfo();
@@ -1463,7 +1523,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         wins: state.winsToday, losses: state.lossesToday,
         consecutiveLosses: state.consecutiveLosses, dailyPnlUsdt: state.dailyPnlUsdt,
       },
-      dailyReport, derivDailyReport, weeklyReport, trades, logs: state.logs,
+      dailyReport, derivDailyReport, weeklyReport, derivWeeklyReport, trades, logs: state.logs,
       deriv: {
         enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE,
         transport: 'Price: Public WS R_100 only + Ping 30s | Trade: REST bulk-purchase | Results: Contract profit first, balance-diff backup',
@@ -1474,12 +1534,13 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
         lastPrice: deriv.lastPrice, ema20: null, referencePrice: deriv.referencePrice, inTrade: deriv.inTrade,
         currentType: deriv.currentType, currentContractId: deriv.currentContractId,
         stake: DEFAULTS.DERIV_STAKE, duration: '3 ticks', signal: deriv.lastSignal, lastResult: deriv.lastResult,
-        strategy: 'STREAK 3 REVERSAL + MOVE >= 0.5 - NO EMA',
+        strategy: 'STREAK 3 + CONFIRMATION + MOVE >= 0.8 - NO EMA',
         streak: DEFAULTS.DERIV_STREAK, emaPeriod: null, minMove: DEFAULTS.DERIV_MIN_MOVE,
         tradesToday: deriv.tradesToday, winsToday: deriv.winsToday, lossesToday: deriv.lossesToday,
         consecutiveLosses: deriv.consecutiveLosses, dailyPnl: deriv.dailyPnl, cooldownUntil: deriv.cooldownUntil,
         isRunning: deriv.isRunning, trades: derivTrades,
         dailyReport: derivDailyReport,
+        weeklyReport: derivWeeklyReport,
       },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1497,7 +1558,8 @@ app.get('/api/admin/report/daily', requireAdminAuth, async (req, res) => {
 app.get('/api/admin/report/weekly', requireAdminAuth, async (req, res) => {
   try {
     const report = await getWeeklyReport();
-    res.json(report);
+    const derivReport = await getDerivWeeklyReport();
+    res.json({ sol: report, deriv: derivReport, combinedPnl: Number((report.summary.totalPnlUsdt + derivReport.summary.totalPnl).toFixed(4)) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -1535,60 +1597,68 @@ app.post('/api/admin/resume', requireAdminAuth, async (req, res) => {
   res.json({ message: 'Bot resumed (SOL + Deriv)', status: 'RUNNING' });
 });
 
-app.post('/api/admin/buy', requireAdminAuth, async (req, res) => {
-  try {
-    if (state.inPosition) return res.status(400).json({ error: 'Already in position.' });
-    const livePrice = await fetchLivePrice();
-    state.lastPrice = livePrice;
-    const floorGuard = getFloorGuard(livePrice);
-    if (floorGuard.blocked) return res.status(400).json({ error: floorGuard.reason });
-    await executeMarketBuy(livePrice, 'MANUAL');
-    res.json({ message: 'Manual buy executed', entryPrice: state.entryPrice, qty: state.purchasedQty });
-  } catch (err) { addLog(`MANUAL BUY failed: ${err.message}`); res.status(500).json({ error: err.message }); }
-});
-
-app.post('/api/admin/sell', requireAdminAuth, async (req, res) => {
-  try {
-    if (!state.inPosition) return res.status(400).json({ error: 'Not in position.' });
-    const livePrice = await fetchLivePrice();
-    state.lastPrice = livePrice;
-    await executeMarketSell(livePrice, 'MANUAL_SELL');
-    res.json({ message: 'Manual sell executed', dailyPnlUsdt: state.dailyPnlUsdt });
-  } catch (err) { addLog(`MANUAL SELL failed: ${err.message}`); res.status(500).json({ error: err.message }); }
-});
-
 app.post('/api/admin/deriv/pause', requireAdminAuth, async (req, res) => {
   deriv.isRunning = false;
+  addLog('[DERIV R_100] Deriv PAUSED via admin.');
   await saveDerivToDb();
-  res.json({ message: 'Deriv paused' });
+  res.json({ message: 'Deriv paused', status: 'PAUSED' });
 });
 
 app.post('/api/admin/deriv/resume', requireAdminAuth, async (req, res) => {
   deriv.isRunning = true;
+  addLog('[DERIV R_100] Deriv RESUMED via admin.');
   await saveDerivToDb();
-  res.json({ message: 'Deriv resumed' });
+  res.json({ message: 'Deriv resumed', status: 'RUNNING' });
+});
+
+app.post('/api/admin/buy', requireAdminAuth, async (req, res) => {
+  try {
+    if (!state.isRunning) return res.status(400).json({ error: 'Bot is paused.' });
+    if (state.inPosition) return res.status(400).json({ error: 'Already in position.' });
+    const livePrice = await fetchLivePrice();
+    state.lastPrice = livePrice;
+    await executeMarketBuy(livePrice, 'MANUAL');
+    res.json({ message: 'Manual buy executed', entryPrice: state.entryPrice, qty: state.purchasedQty });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/admin/sell', requireAdminAuth, async (req, res) => {
+  try {
+    if (!state.inPosition) return res.status(400).json({ error: 'No position to sell.' });
+    const livePrice = await fetchLivePrice();
+    state.lastPrice = livePrice;
+    await executeMarketSell(livePrice, 'MANUAL_SELL');
+    res.json({ message: 'Manual sell executed' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ==========================================
-// 9. START SERVER
+// 9. STARTUP
 // ==========================================
-const PORT = process.env.PORT || 10000;
+const PORT = process.env.PORT || 3000;
+
 async function start() {
-  try {
-    await initDatabase();
-    await syncBinanceTime();
-    const { dateStr } = getLagosTimeInfo();
-    if (state.currentDate !== dateStr) await resetDailyStats(dateStr);
-    if (deriv.currentDate !== dateStr) await resetDerivDaily(dateStr);
-    app.listen(PORT, '0.0.0.0', () => {
-      addLog(`Server running on port ${PORT} | ${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'} | Deriv ${DERIV_MODE} R_100 Streak 3 Reversal + Move >= 0.5 + 3 ticks`);
-    });
-    setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
-    runTradingCycle();
-    connectDerivPublic();
-  } catch (err) {
-    console.error('Startup failed:', err);
-    process.exit(1);
+  await initDatabase();
+  await syncBinanceTime();
+  const { dateStr } = getLagosTimeInfo();
+  if (!state.currentDate) {
+    state.currentDate = dateStr;
+    await saveStateToDb();
   }
+  if (!deriv.currentDate) {
+    deriv.currentDate = dateStr;
+    await saveDerivToDb();
+  }
+  connectDerivPublic();
+  setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
+  runTradingCycle();
+  app.listen(PORT, () => {
+    console.log(`SOL + Deriv R_100 Bot V14.6 listening on port ${PORT}`);
+    console.log(`Deriv: R_100 STREAK 3 + CONFIRMATION + MOVE >= 0.8 | Stake $${DEFAULTS.DERIV_STAKE} | Daily Loss -$${DEFAULTS.DERIV_DAILY_LOSS}`);
+  });
 }
-start();
+
+start().catch((err) => {
+  console.error('Startup failed:', err);
+  process.exit(1);
+});
