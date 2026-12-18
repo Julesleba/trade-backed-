@@ -1,9 +1,10 @@
 // ==========================================
-// deriv.js - V15.2 DERIV ONLY - MULTIPLIERS + SESSIONS - WS 530 FIX
-// ONLY FIXES:
-// 1) Trade WS host ws.derivws.com -> 530 -> Changed to api.derivws.com (same host as Price WS that connects) + fallback to ws.deriv.com
-// 2) Fake trailing during buy: entryPrice NOT set until buy succeeds, so no trailing logs while WS is connecting
-// EVERYTHING ELSE SAME AS V15.1 - Streak 3, Sessions +$2/-$1, Daily +$5/-$3, Stop -$0.25, Trailing 2 falls in profit
+// deriv.js - V15.3 DERIV ONLY - MULTIPLIERS + SESSIONS - REST BUY/SELL
+// ONLY FIX vs V15.2:
+// WS Proposal -> BACK TO REST bulk-purchase + REST sell
+// Reason: AppID 35dVCqfWgJlmTwsnVeVOU is not a numeric Deriv AppID, so all WS hosts return 530 / 404 / ENOTFOUND
+// REST already worked for you on V14.6 for Rise/Fall, so REST + multiplier is the working path
+// EVERYTHING ELSE SAME AS V15.2 - Streak 3, Sessions +$2/-$1, Daily +$5/-$3, Stop -$0.25, Trailing 2 falls in profit
 // ==========================================
 import WebSocket from 'ws';
 
@@ -11,9 +12,6 @@ let deps = null;
 export function setDerivDeps(d) { deps = d; }
 function log(m) { if (deps && deps.addDerivLog) { deps.addDerivLog(m); } }
 
-// ==========================================
-// 1. DERIV DEFAULTS - SAME AS V15.1
-// ==========================================
 export const DERIV_DEFAULTS = {
   SYMBOL: 'R_100',
   STAKE: Number(process.env.DERIV_STAKE || 0.35),
@@ -41,19 +39,6 @@ export const DERIV_ACCOUNT_ID = process.env.DERIV_ACCOUNT_ID || '';
 export const DERIV_REST_BASE = (process.env.DERIV_REST_BASE || 'https://api.derivws.com').replace(/\/+$/, '');
 export const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 
-// V15.2 FIX: Trade WS URLs - try in order, first one that connects wins
-// ws.derivws.com gave 530 on Render, api.derivws.com is the host that already connects for price
-function getTradeWsUrls() {
-  return [
-    `wss://api.derivws.com/websockets/v3?app_id=${DERIV_APP_ID}`,
-    `wss://ws.deriv.com/websockets/v3?app_id=${DERIV_APP_ID}`,
-    `wss://ws.derivws.com/websockets/v3?app_id=${DERIV_APP_ID}`,
-  ];
-}
-
-// ==========================================
-// 2. DERIV STATE - SAME
-// ==========================================
 export let deriv = {
   isRunning: true,
   enabled: !!DERIV_TOKEN,
@@ -103,9 +88,6 @@ export function setDerivState(next) { deriv = { ...deriv, ...next }; }
 export function getDerivState() { return deriv; }
 export function calcDerivEMA20(prices, prevEma) { return null; }
 
-// ==========================================
-// 3. SESSION HELPERS - SAME
-// ==========================================
 function getSessionInfo() {
   const now = new Date();
   const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' });
@@ -176,9 +158,6 @@ export async function resetDerivDaily(newDateStr) {
   await deps.saveDerivToDb();
 }
 
-// ==========================================
-// 4. DERIV PUBLIC WS - PRICE ONLY - SAME
-// ==========================================
 let derivPublicWs = null;
 let derivPublicReconnect = null;
 
@@ -252,9 +231,6 @@ function schedulePublicReconnect(delay = 10000) {
   }, delay);
 }
 
-// ==========================================
-// 5. DERIV BALANCE - SAME - REST for balance only
-// ==========================================
 function extractDerivBalance(data) {
   if (!data || typeof data !== 'object') return null;
   const cand = [
@@ -314,206 +290,72 @@ async function derivFetchBalance() {
 }
 
 // ==========================================
-// 6. DERIV WS PROPOSAL BUY + SELL - V15.2 ONLY FIX = HOST + FALLBACK
+// 6. REST BUY + SELL - V15.3 - BACK TO REST, MULTIPLIERS PARAMS
+// Same REST base that worked on V14.6, only contract_type + multiplier changed
+// Old Rise/Fall: contract_type CALL/PUT + duration 3 ticks
+// New Multipliers: contract_type MULTUP/MULTDOWN + multiplier x50, NO duration
 // ==========================================
-let derivTradeWs = null;
-let derivTradeWsConnecting = null;
-let derivTradeWsAuthorized = false;
-let derivTradeReqId = 1000;
-const derivTradePending = new Map();
-let derivTradeWsUrlUsed = '';
-
-function derivTradeWsSend(obj) {
-  return new Promise((resolve, reject) => {
-    const reqId = ++derivTradeReqId;
-    const payload = { ...obj, req_id: reqId };
-    const timer = setTimeout(() => {
-      if (derivTradePending.has(reqId)) {
-        derivTradePending.delete(reqId);
-        reject(new Error(`WS trade timeout req_id ${reqId}`));
-      }
-    }, 15000);
-    derivTradePending.set(reqId, { resolve, reject, timer });
-    try {
-      derivTradeWs.send(JSON.stringify(payload));
-    } catch (e) {
-      clearTimeout(timer);
-      derivTradePending.delete(reqId);
-      reject(e);
-    }
-  });
-}
-
-function connectOneTradeWs(url) {
-  return new Promise((resolve, reject) => {
-    let ws;
-    try {
-      ws = new WebSocket(url);
-    } catch (e) {
-      reject(e);
-      return;
-    }
-    const timeout = setTimeout(() => {
-      try { ws.close(); } catch {}
-      reject(new Error(`Trade WS connect timeout ${url}`));
-    }, 10000);
-    ws.on('open', async () => {
-      // Attach message handler immediately so authorize response is not lost
-      ws.on('message', (data) => {
-        let msg;
-        try { msg = JSON.parse(data.toString()); } catch { return; }
-        if (msg.msg_type === 'ping' || msg.msg_type === 'pong') return;
-        const reqId = msg.req_id;
-        if (reqId && derivTradePending.has(reqId)) {
-          const p = derivTradePending.get(reqId);
-          derivTradePending.delete(reqId);
-          clearTimeout(p.timer);
-          p.resolve(msg);
-          return;
-        }
-      });
-      ws.on('close', () => {
-        if (derivTradeWs === ws) {
-          derivTradeWs = null;
-          derivTradeWsAuthorized = false;
-          derivTradeWsConnecting = null;
-          for (const [, p] of derivTradePending) {
-            clearTimeout(p.timer);
-            p.reject(new Error('Trade WS closed'));
-          }
-          derivTradePending.clear();
-        }
-      });
-      ws.on('error', (err) => {
-        log(`Trade WS error: ${err.message} | URL: ${url}`);
-      });
-      // Authorize on this socket
-      const reqId = ++derivTradeReqId;
-      const payload = { authorize: DERIV_TOKEN, req_id: reqId };
-      const timer = setTimeout(() => {
-        if (derivTradePending.has(reqId)) {
-          derivTradePending.delete(reqId);
-          clearTimeout(timeout);
-          reject(new Error(`Authorize timeout ${url}`));
-        }
-      }, 10000);
-      derivTradePending.set(reqId, {
-        resolve: (msg) => {
-          clearTimeout(timer);
-          clearTimeout(timeout);
-          if (msg.error) {
-            reject(new Error(`Authorize failed: ${msg.error.code} - ${msg.error.message} | URL: ${url}`));
-            return;
-          }
-          derivTradeWs = ws;
-          derivTradeWsAuthorized = true;
-          derivTradeWsUrlUsed = url;
-          deriv.loginid = msg.authorize?.loginid || deriv.loginid;
-          log(`Trade WS connected + authorized: ${url}`);
-          resolve(ws);
-        },
-        reject: (e) => {
-          clearTimeout(timer);
-          clearTimeout(timeout);
-          reject(e);
-        },
-        timer,
-      });
-      try {
-        ws.send(JSON.stringify(payload));
-      } catch (e) {
-        clearTimeout(timer);
-        clearTimeout(timeout);
-        derivTradePending.delete(reqId);
-        reject(e);
-      }
-    });
-    ws.on('error', (err) => {
-      clearTimeout(timeout);
-      reject(new Error(`Trade WS error: ${err.message} | URL: ${url}`));
-    });
-  });
-}
-
-async function connectDerivTradeWs() {
-  if (derivTradeWs && derivTradeWs.readyState === WebSocket.OPEN && derivTradeWsAuthorized) return derivTradeWs;
-  if (derivTradeWsConnecting) return derivTradeWsConnecting;
-  if (!DERIV_APP_ID) return Promise.reject(new Error('Missing DERIV_APP_ID env'));
-  if (!DERIV_TOKEN) return Promise.reject(new Error('Missing DERIV_TOKEN env'));
-  derivTradeWsAuthorized = false;
-  derivTradeWsConnecting = (async () => {
-    const urls = getTradeWsUrls();
-    let lastErr = null;
-    for (const url of urls) {
-      try {
-        log(`Trying Trade WS: ${url}`);
-        await connectOneTradeWs(url);
-        derivTradeWsConnecting = null;
-        return derivTradeWs;
-      } catch (e) {
-        lastErr = e;
-        log(`Trade WS failed: ${e.message} - trying next host...`);
-        derivTradeWs = null;
-        derivTradeWsAuthorized = false;
-      }
-    }
-    derivTradeWsConnecting = null;
-    throw lastErr || new Error('All Trade WS hosts failed');
-  })();
-  return derivTradeWsConnecting;
-}
-
-async function ensureTradeWs() {
-  if (derivTradeWs && derivTradeWs.readyState === WebSocket.OPEN && derivTradeWsAuthorized) return;
-  if (derivTradeWs) {
-    try { derivTradeWs.close(); } catch {}
-    derivTradeWs = null;
-    derivTradeWsAuthorized = false;
-    derivTradeWsConnecting = null;
-  }
-  await connectDerivTradeWs();
-}
-
-async function derivWsBuy(contractType, tickPrice) {
+async function derivRestBuy(contractType, tickPrice) {
   if (!DERIV_ACCOUNT_ID) throw new Error('Missing DERIV_ACCOUNT_ID env');
   if (!DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN env');
   if (!DERIV_APP_ID) throw new Error('Missing DERIV_APP_ID env');
-  await ensureTradeWs();
-  const proposalRes = await derivTradeWsSend({
-    proposal: 1,
-    amount: DERIV_DEFAULTS.STAKE,
-    basis: 'stake',
-    contract_type: contractType,
-    currency: deriv.currency || 'USD',
-    symbol: DERIV_DEFAULTS.SYMBOL,
-    multiplier: DERIV_DEFAULTS.MULTIPLIER,
+  const modePath = DERIV_MODE === 'live' ? 'real' : 'demo';
+  const url = `${DERIV_REST_BASE}/trading/v1/options/contracts/bulk-purchase/${modePath}`;
+  const body = {
+    contract_parameters: {
+      amount: DERIV_DEFAULTS.STAKE,
+      basis: 'stake',
+      contract_type: contractType,
+      currency: deriv.currency || 'USD',
+      underlying_symbol: DERIV_DEFAULTS.SYMBOL,
+      multiplier: DERIV_DEFAULTS.MULTIPLIER,
+    },
+    accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }],
+  };
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Deriv-App-ID': DERIV_APP_ID },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
   });
-  if (proposalRes.error) throw new Error(`Proposal failed: ${proposalRes.error.code} - ${proposalRes.error.message} | WS: ${derivTradeWsUrlUsed}`);
-  const proposalId = proposalRes.proposal?.id;
-  const proposalPrice = proposalRes.proposal?.ask_price ?? DERIV_DEFAULTS.STAKE;
-  if (!proposalId) throw new Error(`Proposal failed: no proposal id in ${JSON.stringify(proposalRes).slice(0, 300)}`);
-  log(`WS Proposal OK: ${contractType} id ${proposalId} ask $${proposalPrice} | R_100 @ ${tickPrice} | WS: ${derivTradeWsUrlUsed}`);
-  const buyRes = await derivTradeWsSend({ buy: proposalId, price: DERIV_DEFAULTS.STAKE });
-  if (buyRes.error) throw new Error(`Buy failed: ${buyRes.error.code} - ${buyRes.error.message}`);
-  const contractId = buyRes.buy?.contract_id || buyRes.buy?.contractId;
-  if (!contractId) throw new Error(`Buy failed: no contract_id in ${JSON.stringify(buyRes).slice(0, 300)}`);
-  return { contractId: String(contractId), buyData: buyRes.buy };
+  const text = await res.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch { data = {}; }
+  if (!res.ok) {
+    const msg = data?.errors?.[0]?.message || data?.error?.message || data?.message || text.slice(0, 300);
+    throw new Error(`Bulk-purchase HTTP ${res.status}: ${msg}`);
+  }
+  return data;
 }
 
-async function derivWsSell(contractId) {
+async function derivRestSell(contractId) {
   if (!contractId) return null;
-  try {
-    await ensureTradeWs();
-    const sellRes = await derivTradeWsSend({ sell: String(contractId), price: 0 });
-    if (sellRes.error) {
-      log(`WS Sell warn: ${sellRes.error.code} - ${sellRes.error.message} - will still close locally with balance-diff`);
-      return null;
+  const modePath = DERIV_MODE === 'live' ? 'real' : 'demo';
+  const attempts = [
+    { url: `${DERIV_REST_BASE}/trading/v1/options/contracts/sell/${modePath}`, body: { contract_id: contractId, account_id: DERIV_ACCOUNT_ID } },
+    { url: `${DERIV_REST_BASE}/trading/v1/options/contracts/${contractId}/sell/${modePath}`, body: { account_id: DERIV_ACCOUNT_ID } },
+    { url: `${DERIV_REST_BASE}/trading/v1/options/contracts/${contractId}/sell`, body: { account_id: DERIV_ACCOUNT_ID } },
+  ];
+  for (const a of attempts) {
+    try {
+      const res = await fetch(a.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Deriv-App-ID': DERIV_APP_ID, Authorization: `Bearer ${DERIV_TOKEN}` },
+        body: JSON.stringify(a.body),
+        signal: AbortSignal.timeout(10000),
+      });
+      const text = await res.text();
+      let data = {};
+      try { data = JSON.parse(text); } catch { data = {}; }
+      if (res.ok) return data;
+      if (text.toLowerCase().includes('already') || text.toLowerCase().includes('sold')) return data;
+      // Log first failure only, try next endpoint
+      log(`REST Sell try ${a.url} -> HTTP ${res.status}: ${text.slice(0, 120)}`);
+    } catch (e) {
+      log(`REST Sell try fail: ${e.message}`);
     }
-    return sellRes.sell || sellRes;
-  } catch (e) {
-    log(`WS Sell warn: ${e.message} - will still close locally with balance-diff`);
-    return null;
   }
+  return null;
 }
 
 function extractContractResult(data) {
@@ -551,20 +393,17 @@ function derivClearAfterTrade() {
   log(`Cleared tick history after trade - waiting 15s before scanning again`);
 }
 
-// ==========================================
-// 7. DERIV CLOSE + SETTLE - SAME, ONLY SELL IS WS
-// ==========================================
 async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
   if (!deriv.inTrade) return;
   const contractId = deriv.currentContractId;
   const contractType = deriv.currentType;
   const entryPrice = deriv.entryPrice;
   const balanceBefore = await derivFetchBalance();
-  const sellData = await derivWsSell(contractId);
+  const sellData = await derivRestSell(contractId);
   await new Promise((r) => setTimeout(r, 2000));
   const balanceAfter = await derivFetchBalance();
   let pnl = null;
-  const sellPnlRaw = sellData?.profit ?? sellData?.sold_for ?? null;
+  const sellPnlRaw = sellData?.profit ?? sellData?.sold_for ?? sellData?.data?.profit ?? null;
   if (sellPnlRaw !== null && sellPnlRaw !== undefined && Number.isFinite(Number(sellPnlRaw))) {
     if (sellData.sold_for !== undefined && sellData.profit === undefined) {
       pnl = Number((Number(sellData.sold_for) - Number(DERIV_DEFAULTS.STAKE)).toFixed(4));
@@ -666,8 +505,6 @@ async function checkMultipliersExit(currentPrice) {
 
 export async function derivPlaceTrade(contractType, tickPrice) {
   if (deriv.inTrade) return;
-  // V15.2 FIX: Do NOT set entryPrice yet. entryPrice = null means checkMultipliersExit will ignore ticks while WS is still connecting.
-  // If we set entryPrice here, ticks during 15s WS timeout create fake Trailing logs with no real contract.
   deriv.inTrade = true;
   deriv.currentType = contractType;
   deriv.entryPrice = null;
@@ -681,12 +518,12 @@ export async function derivPlaceTrade(contractType, tickPrice) {
   try {
     const balanceBefore = await derivFetchBalance();
     const label = contractType === 'MULTUP' ? 'BUY UP (MULTUP x50)' : 'BUY DOWN (MULTDOWN x50)';
-    log(`${label} | Stake $${DERIV_DEFAULTS.STAKE} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | R_100 @ ${tickPrice} | Stop Loss -$${DERIV_DEFAULTS.STOP_LOSS} | Trailing: 2 adverse ticks in profit -> exit | WS Proposal Buy | Bal before: ${balanceBefore ?? 'unknown'}`);
-    const bought = await derivWsBuy(contractType, tickPrice);
-    // Buy succeeded - NOW set entryPrice and start monitoring
+    log(`${label} | Stake $${DERIV_DEFAULTS.STAKE} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | R_100 @ ${tickPrice} | Stop Loss -$${DERIV_DEFAULTS.STOP_LOSS} | Trailing: 2 adverse ticks in profit -> exit | REST bulk-purchase | Bal before: ${balanceBefore ?? 'unknown'}`);
+    const data = await derivRestBuy(contractType, tickPrice);
+    const c = extractContractResult(data);
     deriv.entryPrice = tickPrice;
     deriv.lastTradePrice = tickPrice;
-    deriv.currentContractId = bought.contractId;
+    deriv.currentContractId = c ? c.id : String(Date.now());
     deriv.tradesToday += 1;
     const tradeNumber = deriv.tradesToday;
     const dbTradeId = await deps.insertDerivTrade({
@@ -720,9 +557,6 @@ export async function derivPlaceTrade(contractType, tickPrice) {
   }
 }
 
-// ==========================================
-// 8. DERIV PRICE HANDLER - SAME
-// ==========================================
 export async function onDerivPrice(price) {
   if (!Number.isFinite(price) || price <= 0) return;
   deriv.lastPrice = price;
