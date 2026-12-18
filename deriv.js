@@ -1,4 +1,4 @@
-// jjj// ==========================================
+// ==========================================
 // deriv.js - V15.1 DERIV ONLY - MULTIPLIERS + SESSIONS - WS PROPOSAL FIX
 // ONLY FIX: Bulk-purchase REST -> WS Proposal Buy + Sell
 // EVERYTHING ELSE SAME AS V15 - Streak 3, Sessions, Daily, Stop -$0.25, Trailing 2 falls
@@ -56,7 +56,7 @@ export const DERIV_ACCOUNT_ID = process.env.DERIV_ACCOUNT_ID || '';
 export const DERIV_REST_BASE = (process.env.DERIV_REST_BASE || 'https://api.derivws.com').replace(/\/+$/, '');
 
 // V14.3 FIX: New public WS, NO AppID in URL - this is the one that connected before
-export const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
+export const DERIV_PUBLIC_WS_URL = `wss://ws.derivws.com/websockets/v3?app_id=${DERIV_APP_ID}`;
 
 // V15.1 FIX: Trading WS for proposal buy + sell - uses your UUID AppID + authorize token
 export const DERIV_TRADE_WS_URL = `wss://ws.derivws.com/websockets/v3?app_id=${DERIV_APP_ID}`;
@@ -760,7 +760,7 @@ async function checkMultipliersExit(currentPrice) {
     await derivCloseTrade('STOP_LOSS_-0.25', currentPrice, deriv._dbTradeId);
     return;
   }
-  if (livePnl > 0) {
+  if (livePnl > 0.12) {
     let isAdverse = false;
     if (deriv.currentType === 'MULTUP') {
       if (deriv.lastTradePrice !== null && currentPrice < deriv.lastTradePrice) {
@@ -773,7 +773,7 @@ async function checkMultipliersExit(currentPrice) {
     }
     if (isAdverse) {
       deriv.adverseCount += 1;
-      log(`Trailing check: Profit $${livePnl} > $0, adverse tick ${deriv.adverseCount}/2 | Price ${deriv.lastTradePrice} -> ${currentPrice}`);
+      log(`Trailing check: Profit $${livePnl} > $0.12, adverse tick ${deriv.adverseCount}/2 | Price ${deriv.lastTradePrice} -> ${currentPrice}`);
     } else {
       if (deriv.adverseCount > 0) {
         log(`Trailing check: Favourable tick, adverse count reset ${deriv.adverseCount} -> 0 | Live PnL $${livePnl}`);
@@ -781,7 +781,7 @@ async function checkMultipliersExit(currentPrice) {
       deriv.adverseCount = 0;
     }
     if (deriv.adverseCount >= 2) {
-      log(`TRAILING EXIT: Profit $${livePnl} > $0 + 2 adverse ticks in a row -> Closing ${deriv.currentType} immediately, taking profit`);
+      log(`TRAILING EXIT: Profit $${livePnl} > $0.12 + 2 adverse ticks in a row -> Closing ${deriv.currentType} immediately, taking profit`);
       await derivCloseTrade('TRAILING_2_FALLS_IN_PROFIT', currentPrice, deriv._dbTradeId);
       return;
     }
