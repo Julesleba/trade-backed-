@@ -1,17 +1,16 @@
 // ==========================================
-// deriv.js - V15.8 DERIV ONLY - MULTIPLIERS TEST - OTP WS + PROPOSAL->BUY + CALL/PUT FALLBACK
-// ONLY FIX vs V15.7:
-// DELETE hardcoded wss://ws.derivws.com/websockets/v3?app_id= (Support: don't build v3 URL, it gives 530)
-// DELETE Gemini direct-buy buy:1 + parameters (Support: unverified for MULT)
-// NEW: POST /trading/v1/options/accounts/{accountId}/otp -> get WS URL from response -> connect to THAT URL
-// NEW: Documented MULT flow: authorize -> proposal -> buy(proposal_id) -> sell(contract_id)
-// FIX: Bulk-purchase/sell auth: NO Bearer header, only Deriv-App-ID + PAT in body (per Support)
-// FALLBACK: If OTP/WS fails -> REST bulk-purchase CALL/PUT (V15.6 method) so we still trade tonight
-// EVERYTHING ELSE SAME - Streak 3, Sessions, Daily, Stop -$0.25, Trailing 2 falls
+// deriv.js - V15.9 DERIV ONLY - MULTIPLIERS FIXED - OTP UUID + PROPOSAL->BUY + BULK TOP-LEVEL
+// FIXES vs V15.7:
+// 1. OTP: Deriv-App-ID = UUID 35dVC... (env), NOT 1089. 1089 -> 401 Invalid application. POST /otp -> WS URL from response -> connect to THAT URL.
+// 2. WS Buy: proposal -> buy(proposal_id) - documented MULT flow per Deriv Support. DELETE Gemini direct-buy buy:1+parameters (unverified for MULT).
+// 3. Bulk fallback: body = { contract_parameters: {...}, accounts: [...] } TOP-LEVEL, NOT { contracts: [{ contract_parameters }] }. Old shape -> 422 FieldIsRequired /contract_parameters missing.
+// 4. Bulk auth: Deriv-App-ID ONLY, NO Bearer header. Balance still uses Bearer (different endpoint).
+// 5. NEVER log full PAT - masked pat_****last4 only. Rotate leaked pat_b053... NOW.
+// EVERYTHING ELSE SAME AS V15.7 - Streak 3, Sessions, Daily, Stop -$0.25, Trailing 2 falls
 // DERIV: R_100 STREAK 3 REVERSAL + MULTIPLIERS x50 PRIMARY (OTP WS) + CALL/PUT FALLBACK (REST bulk)
 // DERIV PRICE: Persistent Public WS api.derivws.com + Ping 25s - NO AppID needed for price
 // DERIV TRADE: WS OTP -> Proposal -> Buy -> Sell | FALLBACK REST bulk-purchase CALL/PUT
-// DERIV EXIT: Stop Loss -$0.25 + Trailing Exit 2 adverse ticks while in profit + Server stop_loss backup via proposal
+// DERIV EXIT: Stop Loss -$0.25 + Trailing Exit 2 adverse ticks while in profit
 // SESSION: Every 2h Lagos clock, Session +$2 / -$1 -> PAUSE until next session
 // DAILY: Daily +$5 / -$3 -> STOP for whole day
 // AFTER TRADE: Let trade finish even if session time reaches - NO force close on session end
@@ -22,9 +21,10 @@ import WebSocket from 'ws';
 let deps = null;
 export function setDerivDeps(d) { deps = d; }
 function log(m) { if (deps && deps.addDerivLog) { deps.addDerivLog(m); } }
+function maskToken(t) { const s = String(t || ''); if (s.length <= 8) return 'pat_****'; return `pat_****${s.slice(-4)}`; }
 
 // ==========================================
-// 1. DERIV DEFAULTS - V15.8 - SAME AS V15.7
+// 1. DERIV DEFAULTS - V15.9 - SAME AS V15.7
 // ==========================================
 export const DERIV_DEFAULTS = {
   SYMBOL: 'R_100',
@@ -51,20 +51,7 @@ export const DERIV_APP_ID = process.env.DERIV_APP_ID || '';
 export const DERIV_ACCOUNT_ID = process.env.DERIV_ACCOUNT_ID || '';
 export const DERIV_REST_BASE = (process.env.DERIV_REST_BASE || 'https://api.derivws.com').replace(/\/+$/, '');
 export const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
-
-// V15.8: WS AppIDs for OTP - env numeric first, then hardcoded 1089. OTP URL is per-account, AppID still needed for OTP header.
 export const DERIV_WS_FALLBACK_APP_ID = '1089';
-function getWsAppIdList() {
-  const list = [];
-  const env = String(DERIV_APP_ID || '').trim();
-  if (env) {
-    if (/^\d+$/.test(env)) { list.push(env); log(`WS AppID list: env AppID ${env} is numeric - will try it FIRST for OTP, fallback 1089 second`); }
-    else { log(`WS AppID list: env DERIV_APP_ID '${env}' is NOT numeric (UUID for REST header) - SKIPPING for WS OTP, will use fallback 1089 for OTP`); }
-  } else { log(`WS AppID list: no DERIV_APP_ID env - will use fallback 1089 for OTP`); }
-  if (!list.includes(DERIV_WS_FALLBACK_APP_ID)) list.push(DERIV_WS_FALLBACK_APP_ID);
-  log(`WS AppID list final: [${list.join(', ')}] | REST header AppID still = '${env || '(missing)'}' for balance/bulk`);
-  return list;
-}
 function getLegacyTradeWsUrl(appId) { return `wss://ws.derivws.com/websockets/v3?app_id=${appId}`; }
 
 // ==========================================
@@ -149,7 +136,7 @@ export function connectDerivPublic() {
 function schedulePublicReconnect(delay = 10000) { if (derivPublicReconnect) return; derivPublicReconnect = setTimeout(() => { derivPublicReconnect = null; derivPublicWs = null; connectDerivPublic(); }, delay); }
 
 // ==========================================
-// 5. DERIV BALANCE - REST - Balance endpoint DOES use Bearer (different from bulk-purchase)
+// 5. DERIV BALANCE - REST - Balance uses Bearer (different endpoint from bulk)
 // ==========================================
 function extractDerivBalance(data) {
   if (!data || typeof data !== 'object') return null;
@@ -175,17 +162,20 @@ async function derivFetchBalance() {
 }
 
 // ==========================================
-// 6A. OTP -> WS TRADE URL + PROPOSAL -> BUY -> SELL - V15.8 PRIMARY (PER DERIV SUPPORT)
-// Support: Don't build v3 URL. POST /otp -> connect to returned URL -> authorize -> proposal -> buy(proposal_id) -> sell(contract_id)
+// 6A. OTP -> WS URL + PROPOSAL -> BUY -> SELL - V15.9 PRIMARY (PER DERIV SUPPORT)
+// OTP: POST /otp with Deriv-App-ID = UUID (env), NOT 1089. 1089 -> 401 Invalid application.
+// Then connect to URL returned by OTP, authorize, proposal, buy(proposal_id), sell(contract_id).
 // ==========================================
-async function derivGetTradeWsUrlViaOtp(appIdForOtp) {
+async function derivGetTradeWsUrlViaOtp() {
   if (!DERIV_ACCOUNT_ID) throw new Error('Missing DERIV_ACCOUNT_ID env for OTP');
   if (!DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN env for OTP');
+  if (!DERIV_APP_ID) throw new Error('Missing DERIV_APP_ID env for OTP - need UUID 35dVC... from developers.deriv.com');
   const otpUrl = `${DERIV_REST_BASE}/trading/v1/options/accounts/${DERIV_ACCOUNT_ID}/otp`;
-  log(`OTP REQUEST: POST ${otpUrl} | Account=${DERIV_ACCOUNT_ID} | Deriv-App-ID header=${appIdForOtp} | Bearer token len=${DERIV_TOKEN.length} | Body empty`);
+  const otpAppId = String(DERIV_APP_ID).trim();
+  log(`OTP REQUEST: POST ${otpUrl} | Account=${DERIV_ACCOUNT_ID} | Deriv-App-ID header=${otpAppId} (UUID, NOT 1089) | Bearer token len=${DERIV_TOKEN.length} | Token masked=${maskToken(DERIV_TOKEN)} | Body empty`);
   const res = await fetch(otpUrl, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${DERIV_TOKEN}`, 'Deriv-App-ID': String(appIdForOtp), 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${DERIV_TOKEN}`, 'Deriv-App-ID': otpAppId, 'Content-Type': 'application/json' },
     body: JSON.stringify({}),
     signal: AbortSignal.timeout(15000),
   });
@@ -197,11 +187,10 @@ async function derivGetTradeWsUrlViaOtp(appIdForOtp) {
     const msg = data?.errors?.[0]?.message || data?.error?.message || data?.message || text.slice(0, 300);
     throw new Error(`OTP HTTP ${res.status} ${code}: ${msg}`);
   }
-  // OTP response shapes: { url }, { data: { url } }, { data: { websocket_url } }, { otp, url }, { websocket_url }
   const wsUrl = data?.url || data?.data?.url || data?.data?.websocket_url || data?.websocket_url || data?.data?.ws_url || data?.ws_url || data?.otp_url || null;
   const otpToken = data?.otp || data?.data?.otp || data?.token || null;
   if (!wsUrl) { log(`OTP FAIL: No WS URL in response. Full: ${text.slice(0, 800)}`); throw new Error(`OTP returned no WS URL: ${text.slice(0, 300)}`); }
-  log(`OTP OK: WS URL returned = ${wsUrl} | otp token present=${!!otpToken} | otp=${otpToken ? String(otpToken).slice(0, 12) + '...' : 'none'}`);
+  log(`OTP OK: WS URL returned = ${wsUrl} | otp token present=${!!otpToken}`);
   return { wsUrl, otpToken, raw: data };
 }
 let derivTradeWs = null; let derivTradeWsConnecting = null; let derivTradeWsAuthorized = false; let derivTradeWsAppId = null; let derivTradeReqId = 1000; const derivTradePending = new Map();
@@ -221,26 +210,25 @@ function closeTradeWs(reason) {
   for (const [, p] of derivTradePending) { clearTimeout(p.timer); p.reject(new Error('Trade WS closed')); }
   derivTradePending.clear();
 }
-async function connectDerivTradeWsViaUrl(wsUrl, appId, otpToken) {
-  if (derivTradeWs && derivTradeWsAppId === String(appId) && derivTradeWs.readyState === WebSocket.OPEN && derivTradeWsAuthorized) return derivTradeWs;
+async function connectDerivTradeWsViaUrl(wsUrl, appIdLabel, otpToken) {
+  if (derivTradeWs && derivTradeWs.readyState === WebSocket.OPEN && derivTradeWsAuthorized) return derivTradeWs;
   if (derivTradeWs) { try { derivTradeWs.close(); } catch {} derivTradeWs = null; derivTradeWsAuthorized = false; derivTradeWsConnecting = null; derivTradeWsAppId = null; }
   if (!DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN env');
-  log(`Trying Trade WS (OTP URL): ${wsUrl} | AppID=${appId} | OTP present=${!!otpToken} | Token len=${DERIV_TOKEN.length}`);
-  derivTradeWsAppId = String(appId); derivTradeWsAuthorized = false;
+  log(`Trying Trade WS (OTP URL): ${wsUrl} | AppID label=${appIdLabel} | OTP present=${!!otpToken} | Token len=${DERIV_TOKEN.length}`);
+  derivTradeWsAppId = String(appIdLabel); derivTradeWsAuthorized = false;
   return new Promise((resolve, reject) => {
     let ws; try { ws = new WebSocket(wsUrl); } catch (e) { reject(e); return; }
     derivTradeWs = ws;
-    const timeout = setTimeout(() => { log(`Trade WS connect timeout AppID=${appId} URL=${wsUrl}`); reject(new Error('Trade WS connect timeout')); }, 15000);
+    const timeout = setTimeout(() => { log(`Trade WS connect timeout AppID=${appIdLabel} URL=${wsUrl}`); reject(new Error('Trade WS connect timeout')); }, 15000);
     ws.on('open', async () => {
-      log(`Trade WS OPEN AppID=${appId} via OTP URL - sending authorize on SAME socket...`);
+      log(`Trade WS OPEN AppID=${appIdLabel} via OTP URL - sending authorize on SAME socket...`);
       try {
-        // Some OTP flows want authorize with otp token, some with PAT. Try PAT first (our token), log full result.
         const auth = await derivTradeWsSend({ authorize: DERIV_TOKEN });
-        if (auth.error) { clearTimeout(timeout); log(`Authorize FAIL AppID=${appId}: ${auth.error.code} - ${auth.error.message} | Full: ${JSON.stringify(auth).slice(0, 400)}`); reject(new Error(`Authorize failed AppID=${appId}: ${auth.error.code} - ${auth.error.message}`)); return; }
+        if (auth.error) { clearTimeout(timeout); log(`Authorize FAIL AppID=${appIdLabel}: ${auth.error.code} - ${auth.error.message} | Full: ${JSON.stringify(auth).slice(0, 400)}`); reject(new Error(`Authorize failed AppID=${appIdLabel}: ${auth.error.code} - ${auth.error.message}`)); return; }
         derivTradeWsAuthorized = true; deriv.loginid = auth.authorize?.loginid || deriv.loginid;
-        log(`Authorize OK AppID=${appId} | loginid=${deriv.loginid} | via OTP URL`);
+        log(`Authorize OK AppID=${appIdLabel} | loginid=${deriv.loginid} | via OTP URL`);
         clearTimeout(timeout); resolve(ws);
-      } catch (e) { clearTimeout(timeout); log(`Authorize EXCEPTION AppID=${appId}: ${e.message}`); reject(e); }
+      } catch (e) { clearTimeout(timeout); log(`Authorize EXCEPTION AppID=${appIdLabel}: ${e.message}`); reject(e); }
     });
     ws.on('message', (data) => {
       let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
@@ -254,76 +242,55 @@ async function connectDerivTradeWsViaUrl(wsUrl, appId, otpToken) {
       if (reqId && derivTradePending.has(reqId)) { const p = derivTradePending.get(reqId); derivTradePending.delete(reqId); clearTimeout(p.timer); p.resolve(msg); return; }
       if (msg.error) log(`WS Trade msg error: ${msg.error.code} - ${msg.error.message} | Full: ${JSON.stringify(msg).slice(0, 300)}`);
     });
-    ws.on('close', (code, reason) => { log(`Trade WS closed AppID=${appId} code:${code} reason:${String(reason).slice(0, 120)}`); derivTradeWs = null; derivTradeWsAuthorized = false; derivTradeWsConnecting = null; for (const [, p] of derivTradePending) { clearTimeout(p.timer); p.reject(new Error('Trade WS closed')); } derivTradePending.clear(); });
-    ws.on('error', (err) => { log(`Trade WS error AppID=${appId}: ${err.message} | URL: ${wsUrl}`); });
+    ws.on('close', (code, reason) => { log(`Trade WS closed AppID=${appIdLabel} code:${code} reason:${String(reason).slice(0, 120)}`); derivTradeWs = null; derivTradeWsAuthorized = false; derivTradeWsConnecting = null; for (const [, p] of derivTradePending) { clearTimeout(p.timer); p.reject(new Error('Trade WS closed')); } derivTradePending.clear(); });
+    ws.on('error', (err) => { log(`Trade WS error AppID=${appIdLabel}: ${err.message} | URL: ${wsUrl}`); });
   });
 }
-async function connectDerivTradeWs(appId) {
-  // PRIMARY: OTP URL. FALLBACK: legacy v3 URL once, logged as legacy.
+async function connectDerivTradeWs() {
   try {
-    const { wsUrl, otpToken } = await derivGetTradeWsUrlViaOtp(appId);
-    return await connectDerivTradeWsViaUrl(wsUrl, appId, otpToken);
+    const { wsUrl, otpToken } = await derivGetTradeWsUrlViaOtp();
+    return await connectDerivTradeWsViaUrl(wsUrl, String(DERIV_APP_ID), otpToken);
   } catch (otpErr) {
-    log(`OTP FLOW FAILED AppID=${appId}: ${otpErr.message} | Trying legacy v3 URL ONCE as last resort (Support says don't build it, but we log it)`);
-    const legacyUrl = getLegacyTradeWsUrl(appId);
+    log(`OTP FLOW FAILED (UUID): ${otpErr.message} | Trying legacy v3 URL ONCE as last resort (Support says don't build it, but we log it)`);
+    const legacyUrl = getLegacyTradeWsUrl(DERIV_WS_FALLBACK_APP_ID);
     log(`Trying Legacy Trade WS: ${legacyUrl}`);
-    return await connectDerivTradeWsViaUrl(legacyUrl, appId, null);
+    return await connectDerivTradeWsViaUrl(legacyUrl, DERIV_WS_FALLBACK_APP_ID, null);
   }
-}
-async function derivWsProposalBuyMultWithAppId(appId, contractType, tickPrice) {
-  log(`--- WS PROPOSAL->BUY MULT ATTEMPT AppID=${appId} | Type=${contractType} | R_100 @ ${tickPrice} ---`);
-  await connectDerivTradeWs(appId);
-  log(`WS Proposal SEND AppID=${appId}: proposal=1 amount=${DERIV_DEFAULTS.STAKE} basis=stake contract_type=${contractType} currency=${deriv.currency || 'USD'} symbol=${DERIV_DEFAULTS.SYMBOL} multiplier=${DERIV_DEFAULTS.MULTIPLIER} limit_order stop_loss=${DERIV_DEFAULTS.STOP_LOSS}`);
-  const proposalRes = await derivTradeWsSend({ proposal: 1, amount: DERIV_DEFAULTS.STAKE, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', symbol: DERIV_DEFAULTS.SYMBOL, multiplier: DERIV_DEFAULTS.MULTIPLIER, limit_order: { stop_loss: DERIV_DEFAULTS.STOP_LOSS } });
-  if (proposalRes.error) { log(`WS Proposal FAIL AppID=${appId}: ${proposalRes.error.code} - ${proposalRes.error.message} | Full: ${JSON.stringify(proposalRes).slice(0, 500)}`); throw new Error(`Proposal failed AppID=${appId}: ${proposalRes.error.code} - ${proposalRes.error.message}`); }
-  const proposalId = proposalRes.proposal?.id; const proposalPrice = proposalRes.proposal?.ask_price ?? DERIV_DEFAULTS.STAKE;
-  if (!proposalId) { log(`WS Proposal FAIL AppID=${appId}: no proposal id | Full: ${JSON.stringify(proposalRes).slice(0, 500)}`); throw new Error(`Proposal failed AppID=${appId}: no proposal id`); }
-  log(`WS Proposal OK AppID=${appId}: ${contractType} id=${proposalId} ask=$${proposalPrice} | R_100 @ ${tickPrice}`);
-  log(`WS Buy SEND AppID=${appId}: buy=${proposalId} price=${DERIV_DEFAULTS.STAKE} (documented proposal_id flow)`);
-  const buyRes = await derivTradeWsSend({ buy: proposalId, price: DERIV_DEFAULTS.STAKE });
-  if (buyRes.error) { log(`WS Buy FAIL AppID=${appId}: ${buyRes.error.code} - ${buyRes.error.message} | Full: ${JSON.stringify(buyRes).slice(0, 500)}`); throw new Error(`Buy failed AppID=${appId}: ${buyRes.error.code} - ${buyRes.error.message}`); }
-  const contractId = buyRes.buy?.contract_id || buyRes.buy?.contractId;
-  if (!contractId) { log(`WS Buy FAIL AppID=${appId}: no contract_id | Full: ${JSON.stringify(buyRes).slice(0, 500)}`); throw new Error(`Buy failed AppID=${appId}: no contract_id`); }
-  log(`WS Buy OK AppID=${appId}: Contract ${contractId} | Type ${contractType} x${DERIV_DEFAULTS.MULTIPLIER} | Proposal ${proposalId} | Server stop_loss -$${DERIV_DEFAULTS.STOP_LOSS} via proposal`);
-  try { const sub = await derivTradeWsSend({ proposal_open_contract: 1, contract_id: String(contractId), subscribe: 1 }); log(`WS proposal_open_contract subscribe: ${JSON.stringify(sub).slice(0, 300)}`); } catch (e) { log(`WS proposal_open_contract subscribe fail (non-fatal): ${e.message}`); }
-  return { contractId: String(contractId), buyData: buyRes.buy, appId: String(appId), proposalId };
 }
 async function derivWsProposalBuyMult(contractType, tickPrice) {
   if (!DERIV_ACCOUNT_ID) throw new Error('Missing DERIV_ACCOUNT_ID env');
   if (!DERIV_TOKEN) throw new Error('Missing DERIV_TOKEN env');
-  const appIds = getWsAppIdList();
-  let lastErr = null;
-  for (let i = 0; i < appIds.length; i++) {
-    const appId = appIds[i];
-    try {
-      const r = await derivWsProposalBuyMultWithAppId(appId, contractType, tickPrice);
-      if (i > 0) log(`WS Proposal->Buy SUCCEEDED via FALLBACK AppID=${appId} - CONFIRMED FIX: use 1089 for OTP`);
-      else log(`WS Proposal->Buy SUCCEEDED via FIRST AppID=${appId} - no fallback needed`);
-      return r;
-    } catch (e) { lastErr = e; log(`WS Proposal->Buy ATTEMPT ${i + 1}/${appIds.length} FAILED AppID=${appId}: ${e.message}`); closeTradeWs(`proposal-buy attempt failed AppID=${appId}`); if (i + 1 < appIds.length) log(`FALLBACK: Trying next AppID=${appIds[i + 1]} after failure of ${appId}`); else log(`ALL WS AppIDs FAILED: [${appIds.join(', ')}] - last error: ${e.message}`); }
-  }
-  throw lastErr || new Error('WS Proposal->Buy failed - all AppIDs tried');
+  log(`--- WS PROPOSAL->BUY MULT ATTEMPT | Type=${contractType} | R_100 @ ${tickPrice} | OTP UUID=${DERIV_APP_ID} ---`);
+  await connectDerivTradeWs();
+  log(`WS Proposal SEND: proposal=1 amount=${DERIV_DEFAULTS.STAKE} basis=stake contract_type=${contractType} currency=${deriv.currency || 'USD'} symbol=${DERIV_DEFAULTS.SYMBOL} multiplier=${DERIV_DEFAULTS.MULTIPLIER} limit_order stop_loss=${DERIV_DEFAULTS.STOP_LOSS}`);
+  const proposalRes = await derivTradeWsSend({ proposal: 1, amount: DERIV_DEFAULTS.STAKE, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', symbol: DERIV_DEFAULTS.SYMBOL, multiplier: DERIV_DEFAULTS.MULTIPLIER, limit_order: { stop_loss: DERIV_DEFAULTS.STOP_LOSS } });
+  if (proposalRes.error) { log(`WS Proposal FAIL: ${proposalRes.error.code} - ${proposalRes.error.message} | Full: ${JSON.stringify(proposalRes).slice(0, 500)}`); throw new Error(`Proposal failed: ${proposalRes.error.code} - ${proposalRes.error.message}`); }
+  const proposalId = proposalRes.proposal?.id; const proposalPrice = proposalRes.proposal?.ask_price ?? DERIV_DEFAULTS.STAKE;
+  if (!proposalId) { log(`WS Proposal FAIL: no proposal id | Full: ${JSON.stringify(proposalRes).slice(0, 500)}`); throw new Error(`Proposal failed: no proposal id`); }
+  log(`WS Proposal OK: ${contractType} id=${proposalId} ask=$${proposalPrice} | R_100 @ ${tickPrice}`);
+  log(`WS Buy SEND: buy=${proposalId} price=${DERIV_DEFAULTS.STAKE} (documented proposal_id flow)`);
+  const buyRes = await derivTradeWsSend({ buy: proposalId, price: DERIV_DEFAULTS.STAKE });
+  if (buyRes.error) { log(`WS Buy FAIL: ${buyRes.error.code} - ${buyRes.error.message} | Full: ${JSON.stringify(buyRes).slice(0, 500)}`); throw new Error(`Buy failed: ${buyRes.error.code} - ${buyRes.error.message}`); }
+  const contractId = buyRes.buy?.contract_id || buyRes.buy?.contractId;
+  if (!contractId) { log(`WS Buy FAIL: no contract_id | Full: ${JSON.stringify(buyRes).slice(0, 500)}`); throw new Error(`Buy failed: no contract_id`); }
+  log(`WS Buy OK: Contract ${contractId} | Type ${contractType} x${DERIV_DEFAULTS.MULTIPLIER} | Proposal ${proposalId} | Server stop_loss -$${DERIV_DEFAULTS.STOP_LOSS} via proposal`);
+  try { const sub = await derivTradeWsSend({ proposal_open_contract: 1, contract_id: String(contractId), subscribe: 1 }); log(`WS proposal_open_contract subscribe: ${JSON.stringify(sub).slice(0, 300)}`); } catch (e) { log(`WS proposal_open_contract subscribe fail (non-fatal): ${e.message}`); }
+  return { contractId: String(contractId), buyData: buyRes.buy, appId: String(DERIV_APP_ID), proposalId };
 }
 async function derivWsSell(contractId) {
   if (!contractId) return null;
-  const appIds = getWsAppIdList();
-  for (let i = 0; i < appIds.length; i++) {
-    const appId = appIds[i];
-    try {
-      log(`WS Sell ATTEMPT AppID=${appId}: sell=${contractId} price=0 (market)`);
-      await connectDerivTradeWs(appId);
-      const sellRes = await derivTradeWsSend({ sell: String(contractId), price: 0 });
-      if (sellRes.error) { log(`WS Sell FAIL AppID=${appId}: ${sellRes.error.code} - ${sellRes.error.message} | Full: ${JSON.stringify(sellRes).slice(0, 300)}`); continue; }
-      log(`WS Sell OK AppID=${appId}: Contract ${contractId} | Result: ${JSON.stringify(sellRes.sell || sellRes).slice(0, 300)}`);
-      return sellRes.sell || sellRes;
-    } catch (e) { log(`WS Sell ATTEMPT FAILED AppID=${appId}: ${e.message}`); closeTradeWs(`sell attempt failed AppID=${appId}`); }
-  }
-  log(`WS Sell ALL AppIDs FAILED for Contract ${contractId}`);
-  return null;
+  try {
+    log(`WS Sell ATTEMPT: sell=${contractId} price=0 (market) | via OTP WS`);
+    await connectDerivTradeWs();
+    const sellRes = await derivTradeWsSend({ sell: String(contractId), price: 0 });
+    if (sellRes.error) { log(`WS Sell FAIL: ${sellRes.error.code} - ${sellRes.error.message} | Full: ${JSON.stringify(sellRes).slice(0, 300)}`); return null; }
+    log(`WS Sell OK: Contract ${contractId} | Result: ${JSON.stringify(sellRes.sell || sellRes).slice(0, 300)}`);
+    return sellRes.sell || sellRes;
+  } catch (e) { log(`WS Sell ATTEMPT FAILED: ${e.message}`); closeTradeWs(`sell attempt failed`); return null; }
 }
 
 // ==========================================
-// 6B. REST BULK-PURCHASE CALL/PUT FALLBACK - FIXED AUTH PER SUPPORT: NO Bearer header, only Deriv-App-ID + PAT in body
+// 6B. REST BULK-PURCHASE CALL/PUT FALLBACK - FIXED: TOP-LEVEL contract_parameters + NO Bearer + MASKED TOKEN
 // ==========================================
 async function derivRestBulkBuyCallPut(contractType, tickPrice) {
   if (!DERIV_ACCOUNT_ID) throw new Error('Missing DERIV_ACCOUNT_ID env');
@@ -332,10 +299,10 @@ async function derivRestBulkBuyCallPut(contractType, tickPrice) {
   const modePath = DERIV_MODE === 'live' ? 'real' : 'demo';
   const url = `${DERIV_REST_BASE}/trading/v1/options/contracts/bulk-purchase/${modePath}`;
   const contractParams = { amount: DERIV_DEFAULTS.STAKE, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', underlying_symbol: DERIV_DEFAULTS.SYMBOL, duration: DERIV_DEFAULTS.DURATION, duration_unit: DERIV_DEFAULTS.DURATION_UNIT };
-  const body = { contracts: [{ contract_parameters: contractParams }], accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }] };
-  log(`REST Bulk Buy FALLBACK SEND: POST ${url} | Type=${contractType} | amount=${DERIV_DEFAULTS.STAKE} duration=${DERIV_DEFAULTS.DURATION}${DERIV_DEFAULTS.DURATION_UNIT} | Headers: Deriv-App-ID ONLY (NO Bearer per Support) | AppID=${DERIV_APP_ID} | PAT in body`);
-  log(`REST Bulk Buy FALLBACK BODY: ${JSON.stringify(body).slice(0, 500)}`);
-  // FIX per Support: bulk-purchase wants Deriv-App-ID + PAT in body, NOT Bearer header
+  // FIX: Top-level contract_parameters, NOT contracts[]
+  const body = { contract_parameters: contractParams, accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }] };
+  log(`REST Bulk Buy FALLBACK SEND: POST ${url} | Type=${contractType} | amount=${DERIV_DEFAULTS.STAKE} duration=${DERIV_DEFAULTS.DURATION}${DERIV_DEFAULTS.DURATION_UNIT} | Headers: Deriv-App-ID ONLY (NO Bearer per Support) | AppID=${DERIV_APP_ID} | PAT masked=${maskToken(DERIV_TOKEN)}`);
+  log(`REST Bulk Buy FALLBACK BODY (masked): {"contract_parameters":${JSON.stringify(contractParams)},"accounts":[{"account_id":"${DERIV_ACCOUNT_ID}","token":"${maskToken(DERIV_TOKEN)}"}]}`);
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Deriv-App-ID': DERIV_APP_ID }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
   const text = await res.text(); let data = {}; try { data = JSON.parse(text); } catch {}
   log(`REST Bulk Buy FALLBACK RESP: HTTP ${res.status} | Body: ${text.slice(0, 600)}`);
@@ -347,12 +314,12 @@ async function derivRestBulkSell(contractId) {
   if (!contractId) return null;
   const modePath = DERIV_MODE === 'live' ? 'real' : 'demo';
   const attempts = [
-    { name: 'bulk-sell', url: `${DERIV_REST_BASE}/trading/v1/options/contracts/bulk-sell/${modePath}`, body: { contracts: [{ contract_id: String(contractId) }], accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }] } },
-    { name: 'bulk-sell-alt', url: `${DERIV_REST_BASE}/trading/v1/options/contracts/bulk-sell/${modePath}`, body: { contract_ids: [String(contractId)], accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }] } },
+    { name: 'bulk-sell-top', url: `${DERIV_REST_BASE}/trading/v1/options/contracts/bulk-sell/${modePath}`, body: { contract_id: String(contractId), accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }] } },
+    { name: 'bulk-sell-contracts', url: `${DERIV_REST_BASE}/trading/v1/options/contracts/bulk-sell/${modePath}`, body: { contracts: [{ contract_id: String(contractId) }], accounts: [{ account_id: DERIV_ACCOUNT_ID, token: DERIV_TOKEN }] } },
   ];
   for (const a of attempts) {
     try {
-      log(`REST Sell FALLBACK SEND try ${a.name}: POST ${a.url} | Contract ${contractId} | Headers: Deriv-App-ID ONLY (NO Bearer)`);
+      log(`REST Sell FALLBACK SEND try ${a.name}: POST ${a.url} | Contract ${contractId} | Headers: Deriv-App-ID ONLY (NO Bearer) | Token masked=${maskToken(DERIV_TOKEN)}`);
       const res = await fetch(a.url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Deriv-App-ID': DERIV_APP_ID }, body: JSON.stringify(a.body), signal: AbortSignal.timeout(10000) });
       const text = await res.text(); let data = {}; try { data = JSON.parse(text); } catch {}
       log(`REST Sell FALLBACK RESP try ${a.name}: HTTP ${res.status} | Body: ${text.slice(0, 400)}`);
@@ -464,7 +431,7 @@ export async function derivPlaceTrade(contractType, tickPrice) {
   try {
     const balanceBefore = await derivFetchBalance();
     const label = contractType === 'MULTUP' ? 'BUY UP (MULTUP x50)' : 'BUY DOWN (MULTDOWN x50)';
-    log(`${label} | Stake $${DERIV_DEFAULTS.STAKE} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | R_100 @ ${tickPrice} | Stop Loss -$${DERIV_DEFAULTS.STOP_LOSS} | Trailing: 2 adverse ticks in profit -> exit | PRIMARY OTP WS Proposal->Buy MULT + FALLBACK REST CALL/PUT | Bal before: ${balanceBefore ?? 'unknown'} | Env AppID=${DERIV_APP_ID} Fallback=1089`);
+    log(`${label} | Stake $${DERIV_DEFAULTS.STAKE} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | R_100 @ ${tickPrice} | Stop Loss -$${DERIV_DEFAULTS.STOP_LOSS} | Trailing: 2 adverse ticks in profit -> exit | PRIMARY OTP WS Proposal->Buy MULT (UUID) + FALLBACK REST CALL/PUT (top-level) | Bal before: ${balanceBefore ?? 'unknown'} | Env AppID=${DERIV_APP_ID} | Token masked=${maskToken(DERIV_TOKEN)}`);
     // PRIMARY: OTP WS Proposal->Buy MULT
     try {
       const bought = await derivWsProposalBuyMult(contractType, tickPrice);
@@ -478,7 +445,7 @@ export async function derivPlaceTrade(contractType, tickPrice) {
     } catch (wsErr) {
       log(`PRIMARY OTP WS MULT FAILED: ${wsErr.message} | FALLBACK TO REST CALL/PUT NOW - so we still trade tonight`);
       const fallbackType = contractType === 'MULTUP' ? 'CALL' : 'PUT';
-      log(`FALLBACK: ${contractType} -> ${fallbackType} via REST bulk-purchase (NO Bearer, Deriv-App-ID only) | Stake $${DERIV_DEFAULTS.STAKE} | R_100 @ ${tickPrice}`);
+      log(`FALLBACK: ${contractType} -> ${fallbackType} via REST bulk-purchase (NO Bearer, top-level contract_parameters) | Stake $${DERIV_DEFAULTS.STAKE} | R_100 @ ${tickPrice}`);
       const data = await derivRestBulkBuyCallPut(fallbackType, tickPrice);
       const c = extractContractResult(data);
       deriv.currentType = fallbackType; deriv.tradeReason = `${contractType}->${fallbackType} (OTP WS failed fallback)`; deriv.entryPrice = tickPrice; deriv.lastTradePrice = tickPrice; deriv.currentContractId = c ? c.id : String(Date.now()); deriv.tradeMode = 'CALLPUT_REST';
@@ -490,7 +457,7 @@ export async function derivPlaceTrade(contractType, tickPrice) {
       return;
     }
   } catch (e) {
-    log(`Trade fail BOTH OTP WS MULT + REST CALL/PUT failed: ${e.message} | Env AppID=${DERIV_APP_ID} Fallback=1089 tried`);
+    log(`Trade fail BOTH OTP WS MULT + REST CALL/PUT failed: ${e.message} | Env AppID=${DERIV_APP_ID} Token masked=${maskToken(DERIV_TOKEN)}`);
     deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeMode = null; deriv.cooldownUntil = Date.now() + 30 * 1000;
     await deps.saveDerivToDb();
   }
