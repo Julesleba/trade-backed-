@@ -1,11 +1,10 @@
 // ==========================================
-// deriv.js - V15.10 DERIV ONLY - MULTIPLIERS ONLY - NO FALLBACK - OTP WS PROPOSAL->BUY
-// MULT ONLY: If MULT fails, NO trade, NO CALL/PUT fallback. Log fail, wait next signal.
-// FIX vs V15.9:
-// 1. DELETE CALL/PUT fallback + DELETE REST bulk-purchase/bulk-sell (gone, no 422, no fake contract_id)
-// 2. FIX OTP WS: SKIP authorize on OTP URL (?otp= already auths socket). Sending authorize -> UnknownMethod.
-// 3. FIX: Mask PAT in logs (pat_****last4). Rotate leaked pat_b053... NOW.
-// MULT FLOW: POST /otp (UUID) -> WS URL from OTP -> connect -> SKIP authorize -> proposal -> buy(proposal_id) -> sell(contract_id)
+// deriv.js - V15.11 DERIV ONLY - MULTIPLIERS ONLY - NO FALLBACK - OTP WS PROPOSAL->BUY
+// FIX vs V15.10: Proposal uses underlying_symbol, NOT symbol.
+// Old WS v3 wanted symbol, NEW OTP WS (api.derivws.com/.../ws/demo?otp=) wants underlying_symbol.
+// V15.10 error was: InputValidationFailed - symbol: field is not allowed, underlying_symbol: must be 2-30 char symbol
+// MULT ONLY: If MULT fails, NO trade, NO CALL/PUT fallback.
+// OTP: POST /otp (UUID) -> WS URL from OTP -> connect -> SKIP authorize (?otp= already auths) -> proposal -> buy(proposal_id) -> sell(contract_id)
 // EVERYTHING ELSE SAME - Streak 3, Sessions, Daily, Stop -$0.25, Trailing 2 falls
 // DERIV: R_100 STREAK 3 REVERSAL + MULTIPLIERS x50 ONLY + 1 AT A TIME
 // DERIV PRICE: Persistent Public WS api.derivws.com + Ping 25s - NO AppID needed for price
@@ -24,7 +23,7 @@ function log(m) { if (deps && deps.addDerivLog) { deps.addDerivLog(m); } }
 function maskToken(t) { const s = String(t || ''); if (s.length <= 8) return 'pat_****'; return `pat_****${s.slice(-4)}`; }
 
 // ==========================================
-// 1. DERIV DEFAULTS - V15.10 MULT ONLY
+// 1. DERIV DEFAULTS - V15.11 MULT ONLY
 // ==========================================
 export const DERIV_DEFAULTS = {
   SYMBOL: 'R_100',
@@ -162,10 +161,10 @@ async function derivFetchBalance() {
 }
 
 // ==========================================
-// 6. OTP -> WS URL + PROPOSAL -> BUY -> SELL - MULT ONLY - V15.10
+// 6. OTP -> WS URL + PROPOSAL -> BUY -> SELL - MULT ONLY - V15.11
 // OTP: POST /otp with Deriv-App-ID = UUID (env), NOT 1089.
 // WS: Connect to URL from OTP, SKIP authorize if ?otp= in URL (OTP already auths), else authorize.
-// BUY: proposal -> buy(proposal_id). SELL: sell(contract_id).
+// BUY: proposal (underlying_symbol, NOT symbol) -> buy(proposal_id). SELL: sell(contract_id).
 // NO REST bulk, NO CALL/PUT, NO fallback.
 // ==========================================
 async function derivGetTradeWsUrlViaOtp() {
@@ -271,9 +270,11 @@ async function derivWsProposalBuyMult(contractType, tickPrice) {
   if (contractType !== 'MULTUP' && contractType !== 'MULTDOWN') throw new Error(`MULT ONLY: Invalid type ${contractType} - CALL/PUT not allowed in MULT-ONLY mode`);
   log(`--- WS PROPOSAL->BUY MULT ONLY ATTEMPT | Type=${contractType} | R_100 @ ${tickPrice} | OTP UUID=${DERIV_APP_ID} | NO CALL/PUT fallback ---`);
   await connectDerivTradeWs();
-  log(`WS Proposal SEND: proposal=1 amount=${DERIV_DEFAULTS.STAKE} basis=stake contract_type=${contractType} currency=${deriv.currency || 'USD'} symbol=${DERIV_DEFAULTS.SYMBOL} multiplier=${DERIV_DEFAULTS.MULTIPLIER} limit_order stop_loss=${DERIV_DEFAULTS.STOP_LOSS}`);
-  const proposalRes = await derivTradeWsSend({ proposal: 1, amount: DERIV_DEFAULTS.STAKE, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', symbol: DERIV_DEFAULTS.SYMBOL, multiplier: DERIV_DEFAULTS.MULTIPLIER, limit_order: { stop_loss: DERIV_DEFAULTS.STOP_LOSS } });
-  if (proposalRes.error) { log(`WS Proposal FAIL: ${proposalRes.error.code} - ${proposalRes.error.message} | Full: ${JSON.stringify(proposalRes).slice(0, 500)}`); throw new Error(`Proposal failed: ${proposalRes.error.code} - ${proposalRes.error.message}`); }
+  // V15.11 FIX: OTP WS uses underlying_symbol, NOT symbol. symbol = "field is not allowed" on new WS.
+  const proposalPayload = { proposal: 1, amount: DERIV_DEFAULTS.STAKE, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', underlying_symbol: DERIV_DEFAULTS.SYMBOL, multiplier: DERIV_DEFAULTS.MULTIPLIER, limit_order: { stop_loss: DERIV_DEFAULTS.STOP_LOSS } };
+  log(`WS Proposal SEND: proposal=1 amount=${DERIV_DEFAULTS.STAKE} basis=stake contract_type=${contractType} currency=${deriv.currency || 'USD'} underlying_symbol=${DERIV_DEFAULTS.SYMBOL} (FIX V15.11: was symbol) multiplier=${DERIV_DEFAULTS.MULTIPLIER} limit_order stop_loss=${DERIV_DEFAULTS.STOP_LOSS}`);
+  const proposalRes = await derivTradeWsSend(proposalPayload);
+  if (proposalRes.error) { log(`WS Proposal FAIL: ${proposalRes.error.code} - ${proposalRes.error.message} | Details: ${JSON.stringify(proposalRes.error.details || {})} | Full: ${JSON.stringify(proposalRes).slice(0, 500)}`); throw new Error(`Proposal failed: ${proposalRes.error.code} - ${proposalRes.error.message}`); }
   const proposalId = proposalRes.proposal?.id; const proposalPrice = proposalRes.proposal?.ask_price ?? DERIV_DEFAULTS.STAKE;
   if (!proposalId) { log(`WS Proposal FAIL: no proposal id | Full: ${JSON.stringify(proposalRes).slice(0, 500)}`); throw new Error(`Proposal failed: no proposal id`); }
   log(`WS Proposal OK: ${contractType} id=${proposalId} ask=$${proposalPrice} | R_100 @ ${tickPrice}`);
@@ -372,7 +373,6 @@ async function checkMultipliersExit(currentPrice) {
 }
 export async function derivPlaceTrade(contractType, tickPrice) {
   if (deriv.inTrade) return;
-  // MULT ONLY guard: reject CALL/PUT if somehow passed
   if (contractType !== 'MULTUP' && contractType !== 'MULTDOWN') { log(`MULT ONLY REJECT: Tried to place ${contractType} - CALL/PUT not allowed in MULT-ONLY mode. Skipping.`); return; }
   deriv.inTrade = true; deriv.currentType = contractType; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = Date.now(); deriv.tradeReason = contractType; deriv.tradeMode = 'MULT_WS';
   await deps.saveDerivToDb();
