@@ -12,6 +12,7 @@ const app = express();
 app.use(express.json());
 app.use(cors({ origin: process.env.ALLOWED_ORIGIN || '*', allowedHeaders: ['Content-Type', 'x-admin-secret', 'x-admin-key', 'Authorization'], methods: ['GET', 'POST', 'OPTIONS'] }));
 
+
 // ---- SOL Defaults - EXACT from V14.6 (Deriv defaults now in deriv.js) ----
 const DEFAULTS = {
   SYMBOL: 'SOLUSDT', TRADE_AMOUNT_USDT: 5.5, MIN_TRADE_USDT: 5.10,
