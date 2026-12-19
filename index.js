@@ -1,4 +1,9 @@
-// index.js - V14.6 SPLIT - SOL + Server - Deriv imported from deriv.js - NO LOGIC CHANGE
+// index.js - V14.7 - SOL + Server - Deriv imported from deriv.js - MATCHES DERIV V14.7
+// FIX vs V14.6:
+// 1. Labels: V14.6 / $0.35 / REST / 3 ticks / Daily +$1/-$1.80 -> V14.7 / MULT ONLY x40 / $1.00 / OTP WS / Daily +$5/-$3 / Session +$2/-$1
+// 2. Pause/Resume: deriv.isRunning = false -> setDerivState({ isRunning: false }) - avoids stale object after deriv.js replaces deriv
+// 3. Dashboard deriv: added sessionId, sessionEndsAt, sessionPnl, sessionTrades/Wins/Losses, sessionStoppedReason, multiplier, currentStake, entryPrice, livePnl, peakPnl, tradeMode, stopLoss, sessionProfit/Loss
+// NO SOL LOGIC CHANGE - SOL engine, guards, hard sells, DB, routes all EXACT as V14.6
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -11,7 +16,6 @@ const { Pool } = pg;
 const app = express();
 app.use(express.json());
 app.use(cors({ origin: process.env.ALLOWED_ORIGIN || '*', allowedHeaders: ['Content-Type', 'x-admin-secret', 'x-admin-key', 'Authorization'], methods: ['GET', 'POST', 'OPTIONS'] }));
-
 
 // ---- SOL Defaults - EXACT from V14.6 (Deriv defaults now in deriv.js) ----
 const DEFAULTS = {
@@ -86,7 +90,8 @@ async function initDatabase() {
   } else { state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt); await saveStateToDb(); }
   const dr = await db.query('SELECT data FROM deriv_state WHERE id = 1');
   if (dr.rows.length > 0 && dr.rows[0].data) {
-    setDerivState({ ...dr.rows[0].data, priceHistory: [], ema20: null, inTrade: false, currentContractId: null, connected: false, referencePrice: null, cooldownUntil: null, dailyStoppedReason: dr.rows[0].data.dailyStoppedReason || null });
+    // V14.7: Keep session fields from DB, Fresh Start in deriv.js will clear them on first tick if needed. Do NOT force-clear here.
+    setDerivState({ ...dr.rows[0].data, priceHistory: [], ema20: null, inTrade: false, currentContractId: null, connected: false, referencePrice: null, cooldownUntil: null, dailyStoppedReason: dr.rows[0].data.dailyStoppedReason || null, sessionStoppedReason: dr.rows[0].data.sessionStoppedReason || null });
   } else { await saveDerivToDb(); }
 }
 async function saveStateToDb() { try { await db.query(`INSERT INTO bot_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();`, [JSON.stringify(state)]); } catch (e) { console.error('Failed saving state:', e.message); } }
@@ -118,7 +123,7 @@ async function setReferencePrice(price) { state.referencePrice = price; state.bu
 async function updateTrailingReference(livePrice) { return; }
 async function isUptrend(livePrice) { return true; }
 
-// ---- Wire Deriv deps - THIS is the only new glue, no logic change ----
+// ---- Wire Deriv deps ----
 setDerivDeps({ addDerivLog, saveDerivToDb, getDerivDailyReport, insertDerivTrade, updateDerivTradeResult, getLagosTimeInfo, isSolRunning: () => state.isRunning });
 
 // ---- Live Profit + Balance - EXACT ----
@@ -175,10 +180,11 @@ async function runTradingCycle() {
   } catch (error) { addLog(`ERROR in trading cycle: ${error.message}`); await saveStateToDb(); }
 }
 
-// ---- Routes - EXACT, Deriv routes now use imported deriv ----
+// ---- Routes ----
 function requireAdminAuth(req, res, next) { const secret = process.env.ADMIN_SECRET; if (!secret) return res.status(500).json({ error: 'ADMIN_SECRET is not configured on the server.' }); const headerSecret = req.headers['x-admin-secret'] || req.headers['x-admin-key']; const authHeader = req.headers['authorization']; const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null; const queryKey = req.query.key || req.query.adminKey; const provided = headerSecret || bearerToken || queryKey; if (!provided || provided !== secret) return res.status(401).json({ error: 'Unauthorized: invalid or missing admin secret.' }); next(); }
 
-app.get('/', (req, res) => { res.json({ service: 'SOL + Deriv R_100 Bot - V14.6 SPLIT - STREAK 3 REVERSAL + 3 TICKS + DAILY +$1 / -$1.80 + WEEKLY REPORT', network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE', derivMode: DERIV_MODE, derivSymbol: DERIV_DEFAULTS.SYMBOL, derivTransport: 'Price: Public WS R_100 only + Ping 30s | Trade: REST bulk-purchase contract_parameters | Results: Contract profit first, balance-diff backup', status: state.isRunning ? 'RUNNING' : 'PAUSED', dateWAT: state.currentDate, lastPrice: state.lastPrice, inPosition: state.inPosition, referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice, deriv: deriv }); });
+// FIX V14.7: Root route labels now match deriv.js V14.7
+app.get('/', (req, res) => { res.json({ service: 'SOL + Deriv R_100 Bot - V14.7 - SOL DIP -0.5% + DERIV MULT ONLY x40 Stake $1.00 + Session +$2/-$1 + Daily +$5/-$3 + WEEKLY REPORT', network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE', derivMode: DERIV_MODE, derivSymbol: DERIV_DEFAULTS.SYMBOL, derivTransport: 'Price: Public WS R_100 only + Ping 25s | Trade: OTP WS Proposal (underlying_symbol) -> Buy (proposal_id) -> Sell (int contract_id) | Results: WS Sell profit first, balance-diff backup', status: state.isRunning ? 'RUNNING' : 'PAUSED', dateWAT: state.currentDate, lastPrice: state.lastPrice, inPosition: state.inPosition, referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice, deriv: deriv }); });
 
 app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
   try {
@@ -190,13 +196,14 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
     const dropGuard = getDropGuard(state.lastPrice || 0); const floorGuard = getFloorGuard(state.lastPrice || 0); const ceilingGuard = getCeilingGuard(state.lastPrice || 0);
     res.json({
       network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE', status: state.isRunning ? 'RUNNING' : 'PAUSED',
-      config: { symbol: DEFAULTS.SYMBOL, tradeAmountUsdt: state.tradeAmountUsdt, maxDailyLossUsdt: state.maxDailyLossUsdt, requireBounceTick: state.requireBounceTick, dipBuyPercent: DEFAULTS.DIP_BUY_PERCENT, takeProfitPercent: DEFAULTS.TAKE_PROFIT_PERCENT, hardSell1Percent: DEFAULTS.HARD_SELL_1_PERCENT, hardSell2Percent: DEFAULTS.HARD_SELL_2_PERCENT, stopLossPercent: null, trailStartPercent: null, trailPullbackPercent: null, cooldownMinutes: DEFAULTS.COOLDOWN_MINUTES, maxTradesPerDay: 'UNLIMITED - 24/7 (but 15m cooldown after every sell)', maxConsecutiveLosses: DEFAULTS.MAX_CONSECUTIVE_LOSSES, activeHoursWAT: '24/7 - No Restriction', adaptiveMode: 'DIP_0.5', adaptiveLabel: getAdaptiveLabel(), lastTradeOutcome: state.lastTradeOutcome, trendWindow10m: DEFAULTS.PRICE_WINDOW_10M, trendMinEdgePercent: DEFAULTS.TREND_MIN_EDGE_PERCENT, trendMaxExtendPercent: DEFAULTS.TREND_MAX_EXTEND_PERCENT, trendMomentumMin: DEFAULTS.TREND_MOMENTUM_MIN, dropGuardPercent: DEFAULTS.DROP_GUARD_PERCENT, dropGuardThreshold: '-1.5% in 10m', minPriceFloor: DEFAULTS.MIN_PRICE_FLOOR, floorGuard: 'DO NOT BUY if SOL <= $56.00 - AUTO + MANUAL', maxAutoBuyPrice: DEFAULTS.MAX_AUTO_BUY_PRICE, ceilingGuard: 'DO NOT AUTO-BUY if SOL > $71.00 - MANUAL BUY BYPASSES', derivDailyProfit: DERIV_DEFAULTS.DAILY_PROFIT, derivDailyLoss: DERIV_DEFAULTS.DAILY_LOSS },
+      config: { symbol: DEFAULTS.SYMBOL, tradeAmountUsdt: state.tradeAmountUsdt, maxDailyLossUsdt: state.maxDailyLossUsdt, requireBounceTick: state.requireBounceTick, dipBuyPercent: DEFAULTS.DIP_BUY_PERCENT, takeProfitPercent: DEFAULTS.TAKE_PROFIT_PERCENT, hardSell1Percent: DEFAULTS.HARD_SELL_1_PERCENT, hardSell2Percent: DEFAULTS.HARD_SELL_2_PERCENT, stopLossPercent: null, trailStartPercent: null, trailPullbackPercent: null, cooldownMinutes: DEFAULTS.COOLDOWN_MINUTES, maxTradesPerDay: 'UNLIMITED - 24/7 (but 15m cooldown after every sell)', maxConsecutiveLosses: DEFAULTS.MAX_CONSECUTIVE_LOSSES, activeHoursWAT: '24/7 - No Restriction', adaptiveMode: 'DIP_0.5', adaptiveLabel: getAdaptiveLabel(), lastTradeOutcome: state.lastTradeOutcome, trendWindow10m: DEFAULTS.PRICE_WINDOW_10M, trendMinEdgePercent: DEFAULTS.TREND_MIN_EDGE_PERCENT, trendMaxExtendPercent: DEFAULTS.TREND_MAX_EXTEND_PERCENT, trendMomentumMin: DEFAULTS.TREND_MOMENTUM_MIN, dropGuardPercent: DEFAULTS.DROP_GUARD_PERCENT, dropGuardThreshold: '-1.5% in 10m', minPriceFloor: DEFAULTS.MIN_PRICE_FLOOR, floorGuard: 'DO NOT BUY if SOL <= $56.00 - AUTO + MANUAL', maxAutoBuyPrice: DEFAULTS.MAX_AUTO_BUY_PRICE, ceilingGuard: 'DO NOT AUTO-BUY if SOL > $71.00 - MANUAL BUY BYPASSES', derivDailyProfit: DERIV_DEFAULTS.DAILY_PROFIT, derivDailyLoss: DERIV_DEFAULTS.DAILY_LOSS, derivSessionProfit: DERIV_DEFAULTS.SESSION_PROFIT, derivSessionLoss: DERIV_DEFAULTS.SESSION_LOSS, derivMultiplier: DERIV_DEFAULTS.MULTIPLIER, derivStake: DERIV_DEFAULTS.STAKE, derivStopLoss: DERIV_DEFAULTS.STOP_LOSS, derivMode: 'MULT ONLY x40' },
       market: { dateWAT: state.currentDate, lastPrice: state.lastPrice, rollingAvg: getRollingAverage(state.priceHistory), rollingAvg10m: getRollingAverage(state.priceHistory.slice(-DEFAULTS.PRICE_WINDOW_10M)), referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice, cooldownUntil: state.cooldownUntil, dropGuard, floorGuard, ceilingGuard, price10mAgo: dropGuard.price10mAgo, dropPct10m: dropGuard.dropPct },
       position: { inPosition: state.inPosition, entryPrice: state.entryPrice, highestPriceSinceEntry: state.highestPriceSinceEntry, trailingActive: false, takeProfitPrice: state.takeProfitPrice, stopLossPrice: null, hardSell1Price: state.hardSell1Price, hardSell2Price: state.hardSell2Price, trailStartPrice: null, trailingStopPrice: null, purchasedQty: state.purchasedQty, trailing },
       liveProfit, trailing, hardSellInfo: trailing, dropGuard, floorGuard, ceilingGuard, accountBalance,
       statsToday: { trades: state.tradesToday, wins: state.winsToday, losses: state.lossesToday, consecutiveLosses: state.consecutiveLosses, dailyPnlUsdt: state.dailyPnlUsdt },
       dailyReport, derivDailyReport, weeklyReport, derivWeeklyReport, combinedWeeklyReport, trades, logs: state.logs,
-      deriv: { enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE, transport: 'Price: Public WS R_100 only + Ping 30s | Trade: REST bulk-purchase | Results: Contract profit first, balance-diff backup', pollCount: deriv.pollCount, lastPollAt: deriv.lastPollAt, lastPollError: deriv.lastPollError, symbol: DERIV_DEFAULTS.SYMBOL, loginid: deriv.loginid, balance: deriv.balance, currency: deriv.currency, lastPrice: deriv.lastPrice, referencePrice: deriv.referencePrice, inTrade: deriv.inTrade, currentType: deriv.currentType, currentContractId: deriv.currentContractId, stake: DERIV_DEFAULTS.STAKE, duration: '3 ticks', signal: deriv.lastSignal, lastResult: deriv.lastResult, tradesToday: deriv.tradesToday, winsToday: deriv.winsToday, lossesToday: deriv.lossesToday, consecutiveLosses: deriv.consecutiveLosses, dailyPnl: deriv.dailyPnl, cooldownUntil: deriv.cooldownUntil, isRunning: deriv.isRunning, dailyStoppedReason: deriv.dailyStoppedReason, trades: derivTrades, dailyReport: derivDailyReport },
+      // FIX V14.7: Dashboard deriv now shows Session + MULT fields
+      deriv: { enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE, transport: 'Price: Public WS R_100 only + Ping 25s | Trade: OTP WS Proposal (underlying_symbol) -> Buy -> Sell (int) | MULT ONLY x40', pollCount: deriv.pollCount, lastPollAt: deriv.lastPollAt, lastPollError: deriv.lastPollError, symbol: DERIV_DEFAULTS.SYMBOL, loginid: deriv.loginid, balance: deriv.balance, currency: deriv.currency, lastPrice: deriv.lastPrice, referencePrice: deriv.referencePrice, inTrade: deriv.inTrade, currentType: deriv.currentType, currentContractId: deriv.currentContractId, stake: DERIV_DEFAULTS.STAKE, currentStake: deriv.currentStake, multiplier: DERIV_DEFAULTS.MULTIPLIER, duration: 'MULT - until Stop -$0.25 / Trailing 2 falls', entryPrice: deriv.entryPrice, livePnl: deriv.livePnl, peakPnl: deriv.peakPnl, tradeMode: deriv.tradeMode, stopLoss: DERIV_DEFAULTS.STOP_LOSS, sessionProfit: DERIV_DEFAULTS.SESSION_PROFIT, sessionLoss: DERIV_DEFAULTS.SESSION_LOSS, sessionId: deriv.sessionId, sessionEndsAt: deriv.sessionEndsAt, sessionPnl: deriv.sessionPnl, sessionTrades: deriv.sessionTrades, sessionWins: deriv.sessionWins, sessionLosses: deriv.sessionLosses, sessionStoppedReason: deriv.sessionStoppedReason, signal: deriv.lastSignal, lastResult: deriv.lastResult, tradesToday: deriv.tradesToday, winsToday: deriv.winsToday, lossesToday: deriv.lossesToday, consecutiveLosses: deriv.consecutiveLosses, dailyPnl: deriv.dailyPnl, cooldownUntil: deriv.cooldownUntil, isRunning: deriv.isRunning, dailyStoppedReason: deriv.dailyStoppedReason, trades: derivTrades, dailyReport: derivDailyReport },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -206,30 +213,32 @@ app.get('/api/admin/report/weekly', requireAdminAuth, async (req, res) => { try 
 app.get('/api/admin/report/deriv-weekly', requireAdminAuth, async (req, res) => { try { const report = await getDerivWeeklyReport(); res.json(report); } catch (err) { res.status(500).json({ error: err.message }); } });
 
 app.post('/api/admin/config', requireAdminAuth, async (req, res) => { try { const { tradeAmountUsdt, requireBounceTick } = req.body || {}; if (tradeAmountUsdt !== undefined) { const amt = Number(tradeAmountUsdt); if (!Number.isFinite(amt) || amt < 5) return res.status(400).json({ error: 'tradeAmountUsdt must be a number >= 5.' }); state.tradeAmountUsdt = Number(amt.toFixed(2)); state.maxDailyLossUsdt = calcDailyLossFromAmount(state.tradeAmountUsdt); } if (requireBounceTick !== undefined) state.requireBounceTick = Boolean(requireBounceTick); addLog(`Admin updated config: tradeAmountUsdt=$${state.tradeAmountUsdt}, AUTO maxDailyLossUsdt=$${state.maxDailyLossUsdt}, requireBounceTick=${state.requireBounceTick}`); await saveStateToDb(); res.json({ message: 'Configuration updated', tradeAmountUsdt: state.tradeAmountUsdt, maxDailyLossUsdt: state.maxDailyLossUsdt, requireBounceTick: state.requireBounceTick }); } catch (err) { res.status(500).json({ error: err.message }); } });
-app.post('/api/admin/pause', requireAdminAuth, async (req, res) => { state.isRunning = false; deriv.isRunning = false; addLog('Bot PAUSED via Admin Dashboard. (SOL + Deriv)'); await saveStateToDb(); await saveDerivToDb(); res.json({ message: 'Bot paused', isRunning: state.isRunning }); });
-app.post('/api/admin/resume', requireAdminAuth, async (req, res) => { state.isRunning = true; deriv.isRunning = true; deriv.cooldownUntil = null; addLog('Bot RESUMED via Admin Dashboard. (SOL + Deriv)'); await saveStateToDb(); await saveDerivToDb(); res.json({ message: 'Bot resumed', isRunning: state.isRunning }); });
+// FIX V14.7: Pause/Resume use setDerivState, not direct mutation
+app.post('/api/admin/pause', requireAdminAuth, async (req, res) => { state.isRunning = false; setDerivState({ isRunning: false }); addLog('Bot PAUSED via Admin Dashboard. (SOL + Deriv)'); await saveStateToDb(); await saveDerivToDb(); res.json({ message: 'Bot paused', isRunning: state.isRunning }); });
+app.post('/api/admin/resume', requireAdminAuth, async (req, res) => { state.isRunning = true; setDerivState({ isRunning: true, cooldownUntil: null }); addLog('Bot RESUMED via Admin Dashboard. (SOL + Deriv)'); await saveStateToDb(); await saveDerivToDb(); res.json({ message: 'Bot resumed', isRunning: state.isRunning }); });
 app.post('/api/admin/reset-anchor', requireAdminAuth, async (req, res) => { try { if (state.inPosition) return res.status(400).json({ error: 'Cannot reset anchor while holding an open position.' }); const price = await fetchLivePrice(); state.lastPrice = price; await setReferencePrice(price); res.json({ message: 'Reference price reset', referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice }); } catch (err) { res.status(500).json({ error: err.message }); } });
 app.post('/api/admin/manual-buy', requireAdminAuth, async (req, res) => { try { if (state.inPosition) return res.status(400).json({ error: 'Already in position - sell first or Panic Sell first.' }); const price = await fetchLivePrice(); state.lastPrice = price; const floorGuard = getFloorGuard(price); if (floorGuard.blocked) { addLog(`MANUAL BUY BLOCKED by FLOOR | SOL $${price.toFixed(4)} <= $56.00 Floor - Manual Buy also blocked`); await saveStateToDb(); return res.status(400).json({ error: `Manual Buy blocked: SOL $${price.toFixed(4)} <= $56.00 Floor. Floor applies to Manual Buy too.` }); } if (state.dailyPnlUsdt <= -Math.abs(Number(state.maxDailyLossUsdt))) return res.status(400).json({ error: 'Daily loss limit hit - Manual Buy blocked for today.' }); await executeMarketBuy(price, 'MANUAL'); res.json({ message: 'Manual Buy executed', entryPrice: state.entryPrice, hardSell1Price: state.hardSell1Price, hardSell2Price: state.hardSell2Price, qty: state.purchasedQty }); } catch (err) { addLog(`MANUAL BUY ERROR: ${err.message}`); await saveStateToDb(); res.status(500).json({ error: err.message }); } });
 app.post('/api/admin/panic-sell', requireAdminAuth, async (req, res) => { try { if (!state.inPosition) return res.status(400).json({ error: 'No open position to close.' }); const price = await fetchLivePrice(); state.lastPrice = price; await executeMarketSell(price, 'MANUAL_PANIC_SELL'); res.json({ message: 'Emergency sell executed', exitPrice: price }); } catch (err) { res.status(500).json({ error: err.message }); } });
 app.post('/api/admin/force-clear', requireAdminAuth, async (req, res) => { try { if (!state.inPosition) return res.status(400).json({ error: 'No open position to clear.' }); const price = await fetchLivePrice(); addLog(`FORCE CLEAR pressed - Clearing stuck position at ~$${price.toFixed(4)} without Binance order (dust / NOTIONAL fix)`); await clearStuckPosition(price, 'MANUAL_FORCE_CLEAR'); res.json({ message: 'Stuck position force-cleared. Bot is now FREE.', referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice }); } catch (err) { res.status(500).json({ error: err.message }); } });
 
-// Deriv routes - use imported deriv object, same logic
-app.post('/api/admin/deriv/pause', requireAdminAuth, async (req, res) => { deriv.isRunning = false; addDerivLog('Deriv PAUSED'); await saveDerivToDb(); res.json({ message: 'Deriv paused' }); });
-app.post('/api/admin/deriv/resume', requireAdminAuth, async (req, res) => { deriv.isRunning = true; deriv.cooldownUntil = null; addDerivLog('Deriv RESUMED'); await saveDerivToDb(); res.json({ message: 'Deriv resumed' }); });
-app.post('/api/admin/deriv/reset-ref', requireAdminAuth, async (req, res) => { if (deriv.inTrade) return res.status(400).json({ error: 'In Deriv trade - wait' }); deriv.referencePrice = deriv.lastPrice; deriv.lastSignal = `Ref reset $${deriv.lastPrice}`; await saveDerivToDb(); res.json({ message: 'Deriv ref reset', referencePrice: deriv.referencePrice }); });
-app.post('/api/admin/deriv/test-price', requireAdminAuth, async (req, res) => { res.json({ message: 'Deriv price via Public WS', price: deriv.lastPrice, connected: deriv.connected, symbol: DERIV_DEFAULTS.SYMBOL, lastPollError: deriv.lastPollError }); });
+// Deriv routes - FIX V14.7: use setDerivState
+app.post('/api/admin/deriv/pause', requireAdminAuth, async (req, res) => { setDerivState({ isRunning: false }); addDerivLog('Deriv PAUSED'); await saveDerivToDb(); res.json({ message: 'Deriv paused' }); });
+app.post('/api/admin/deriv/resume', requireAdminAuth, async (req, res) => { setDerivState({ isRunning: true, cooldownUntil: null }); addDerivLog('Deriv RESUMED'); await saveDerivToDb(); res.json({ message: 'Deriv resumed' }); });
+app.post('/api/admin/deriv/reset-ref', requireAdminAuth, async (req, res) => { if (deriv.inTrade) return res.status(400).json({ error: 'In Deriv trade - wait' }); setDerivState({ referencePrice: deriv.lastPrice, lastSignal: `Ref reset $${deriv.lastPrice}` }); await saveDerivToDb(); res.json({ message: 'Deriv ref reset', referencePrice: deriv.referencePrice }); });
+app.post('/api/admin/deriv/test-price', requireAdminAuth, async (req, res) => { res.json({ message: 'Deriv price via Public WS', price: deriv.lastPrice, connected: deriv.connected, symbol: DERIV_DEFAULTS.SYMBOL, lastPollError: deriv.lastPollError, multiplier: DERIV_DEFAULTS.MULTIPLIER, stake: DERIV_DEFAULTS.STAKE, session: { sessionId: deriv.sessionId, sessionEndsAt: deriv.sessionEndsAt, sessionPnl: deriv.sessionPnl, sessionStoppedReason: deriv.sessionStoppedReason }, dailyPnl: deriv.dailyPnl, dailyStoppedReason: deriv.dailyStoppedReason }); });
 
-// ---- Startup - EXACT ----
+// ---- Startup ----
 const PORT = process.env.PORT || 3000;
 initDatabase().then(() => console.log('Neon DB connected')).catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message)).finally(() => {
   app.listen(PORT, async () => {
-    addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.6 SPLIT Legacy WS + REST + JSON Ping - SOL DIP BUY -0.5% (30s) + DERIV STREAK 3 REVERSAL 3 ticks $0.35 | Cooldown 15m | SOL HARD SELL 1 +0.8% | NO SL | NO TRAIL`);
+    // FIX V14.7: Startup log now matches deriv.js V14.7
+    addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.7 MULT ONLY x40 Stake $1.00 OTP WS Proposal->Buy | Session +$2/-$1 | Daily +$5/-$3 | Stop -$0.25 | Trailing 2 falls - SOL DIP BUY -0.5% (30s) | Cooldown 15m | SOL HARD SELL 1 +0.8%`);
     await syncBinanceTime();
     runTradingCycle();
     setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
     setInterval(syncBinanceTime, 60 * 60 * 1000);
     if (DERIV_TOKEN) {
-      addDerivLog(`V14.6 SPLIT started. Price via Public WS + JSON Ping 25s, Trade via REST UUID. AppID: ${DERIV_APP_ID || '(missing)'} Account: ${DERIV_ACCOUNT_ID || '(missing)'}`);
+      addDerivLog(`V14.7 started. Price via Public WS + JSON Ping 25s, Trade via OTP WS Proposal->Buy MULT ONLY x40 Stake $1.00. AppID: ${DERIV_APP_ID || '(missing)'} Account: ${DERIV_ACCOUNT_ID || '(missing)'}`);
       connectDerivPublic();
     } else { addDerivLog('No DERIV_TOKEN - Deriv disabled.'); }
   });
