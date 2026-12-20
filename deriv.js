@@ -1,15 +1,4 @@
-// ==========================================
-// deriv.js - V14.7.6 - STEP LOCK: $0.05 STEPS + $0.01 BUFFER
-// Changes vs V14.7.5 ONLY:
-// 1. Replaced single LOCK $0.10 (arm > $0.10, sell <= $0.10) with STEP LOCK.
-//    Step = $0.05, Buffer = $0.01
-//    Peak >= $0.10 -> Lock = floor(Peak / 0.05) * 0.05 - 0.01
-//    Examples: Peak $0.10 -> Lock $0.09 | Peak $0.15 -> Lock $0.14 | Peak $0.20 -> Lock $0.19
-//              Peak $0.25 -> Lock $0.24 | Peak $0.29 -> Lock $0.24 | Peak $0.50 -> Lock $0.49
-//    Sells as soon as Live <= current Step Lock. Never lets profit fall past highest step reached.
-// 2. Added deriv.stepLockLevel, DERIV_DEFAULTS.LOCK_STEP / LOCK_BUFFER.
-// UNTOUCHED: Everything else from V14.7.5 - Stop -$0.30, No record clear on deploy, Entry Streak 3 Move 0.5, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes, SERVER-CLOSED DETECTION + NO INFINITE RETRY + PORTFOLIO NULL FIX.
-// ==========================================
+
 import WebSocket from 'ws';
 
 let deps = null;
