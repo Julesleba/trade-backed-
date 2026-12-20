@@ -1,17 +1,18 @@
-// index.js - V14.7.8 - SOL + Server - Deriv imported from deriv.js - MATCHES DERIV V14.7.7 / V14.7.8
-// FIX vs V14.7:
-// 1. Deriv Movement saved to DB: exit_reason, peak_pnl, fall_from_peak, steps, ticks, time_sec, high_price, low_price
-// 2. updateDerivTradeResult(dbId, pnl, outcome, exitPrice, exitReason, movement) - was only pnl/outcome/exit
-// 3. getRecentDerivTrades returns movement{} for board Journal
-// 4. Dashboard deriv: live Step Lock + Movement fields + duration Stop -$0.30 / STEP LOCK $0.05
-// 5. Labels: V14.7 / Stop -$0.25 / Trailing -> V14.7.8 / Stop -$0.30 / STEP LOCK $0.05 / Buffer $0.01
-// NO SOL LOGIC CHANGE - SOL engine, guards, hard sells, DB, routes all EXACT as V14.6 / V14.7
+// index.js - V14.7.9 - SOL + Server - Deriv imported from deriv.js - MATCHES DERIV V14.7.9
+// FIX vs V14.7.8:
+// 1. Deriv Movement saved to DB: exit_reason, peak_pnl, fall_from_peak, lowest_pnl, steps, ticks, time_sec, high_price, low_price
+// 2. updateDerivTradeResult(dbId, pnl, outcome, exitPrice, exitReason, movement) - movement now includes lowestPnl (dip before peak)
+// 3. getRecentDerivTrades returns movement{ lowestPnl } for board Journal
+// 4. Dashboard deriv: live Step Lock + Movement + Lowest PnL fields + duration Stop -$0.30 / STEP LOCK $0.05
+// 5. Labels: V14.7.8 -> V14.7.9
+// NO SOL LOGIC CHANGE - SOL engine, guards, hard sells, DB, routes all EXACT as V14.6 / V14.7 / V14.7.8
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import pg from 'pg';
 import { deriv, DERIV_DEFAULTS, DERIV_TOKEN, DERIV_MODE, DERIV_APP_ID, DERIV_ACCOUNT_ID, setDerivDeps, setDerivState, connectDerivPublic, resetDerivDaily } from './deriv.js';
+
 dotenv.config();
 const { Pool } = pg;
 const app = express();
@@ -78,17 +79,18 @@ let state = {
 };
 function calcDailyLossFromAmount(a) { return Number((a * DEFAULTS.DAILY_LOSS_PERCENT_OF_AMOUNT).toFixed(2)); }
 
-// ---- DB - EXACT from V14.6 (SOL + Deriv tables) + V14.7.8 Movement columns ----
+// ---- DB - EXACT from V14.6 (SOL + Deriv tables) + V14.7.9 Movement + Lowest PnL columns ----
 async function initDatabase() {
   await db.query(`CREATE TABLE IF NOT EXISTS bot_state (id INTEGER PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW());`);
   await db.query(`CREATE TABLE IF NOT EXISTS trade_journal (id SERIAL PRIMARY KEY, trade_number INTEGER, trade_date TEXT, entry_price DOUBLE PRECISION, exit_price DOUBLE PRECISION, qty DOUBLE PRECISION, pnl_usdt DOUBLE PRECISION, outcome TEXT, reason TEXT, closed_at TIMESTAMPTZ DEFAULT NOW());`);
   await db.query(`CREATE TABLE IF NOT EXISTS bot_logs (id SERIAL PRIMARY KEY, message TEXT, created_at TIMESTAMPTZ DEFAULT NOW());`);
   await db.query(`CREATE TABLE IF NOT EXISTS deriv_state (id INTEGER PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW());`);
   await db.query(`CREATE TABLE IF NOT EXISTS deriv_trades (id SERIAL PRIMARY KEY, trade_number INTEGER, trade_date TEXT, symbol TEXT, type TEXT, stake DOUBLE PRECISION, entry_price DOUBLE PRECISION, exit_price DOUBLE PRECISION, pnl DOUBLE PRECISION, outcome TEXT, contract_id TEXT, closed_at TIMESTAMPTZ DEFAULT NOW());`);
-  // V14.7.8 - Movement columns - safe if already exist, no wipe
+  // V14.7.9 - Movement columns - safe if already exist, no wipe
   await db.query(`ALTER TABLE deriv_trades ADD COLUMN IF NOT EXISTS exit_reason TEXT;`);
   await db.query(`ALTER TABLE deriv_trades ADD COLUMN IF NOT EXISTS peak_pnl DOUBLE PRECISION;`);
   await db.query(`ALTER TABLE deriv_trades ADD COLUMN IF NOT EXISTS fall_from_peak DOUBLE PRECISION;`);
+  await db.query(`ALTER TABLE deriv_trades ADD COLUMN IF NOT EXISTS lowest_pnl DOUBLE PRECISION;`);
   await db.query(`ALTER TABLE deriv_trades ADD COLUMN IF NOT EXISTS steps TEXT;`);
   await db.query(`ALTER TABLE deriv_trades ADD COLUMN IF NOT EXISTS ticks INTEGER;`);
   await db.query(`ALTER TABLE deriv_trades ADD COLUMN IF NOT EXISTS time_sec INTEGER;`);
@@ -108,20 +110,20 @@ async function saveStateToDb() { try { await db.query(`INSERT INTO bot_state (id
 async function saveDerivToDb() { try { const copy = { ...deriv, priceHistory: [] }; await db.query(`INSERT INTO deriv_state (id, data, updated_at) VALUES (1, $1::jsonb, NOW()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();`, [JSON.stringify(copy)]); } catch (e) { console.error('Failed saving Deriv state:', e.message); } }
 async function insertTradeToDb(r) { try { await db.query(`INSERT INTO trade_journal (trade_number, trade_date, entry_price, exit_price, qty, pnl_usdt, outcome, reason, closed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9);`, [r.tradeNumber, r.date, r.entryPrice, r.exitPrice, r.qty, r.pnlUsdt, r.outcome, r.reason, r.closedAt]); } catch (e) { console.error('Failed inserting trade:', e.message); } }
 async function insertDerivTrade(r) { try { const x = await db.query(`INSERT INTO deriv_trades (trade_number, trade_date, symbol, type, stake, entry_price, exit_price, pnl, outcome, contract_id, closed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id;`, [r.tradeNumber, r.date, r.symbol, r.type, r.stake, r.entryPrice, r.exitPrice, r.pnl, r.outcome, r.contractId, r.closedAt]); return x.rows[0]?.id || null; } catch (e) { console.error('Failed inserting Deriv trade:', e.message); return null; } }
-// V14.7.8 - Now saves exitReason + movement
+// V14.7.9 - Now saves exitReason + movement + lowestPnl (dip)
 async function updateDerivTradeResult(dbId, pnl, outcome, exitPrice, exitReason = null, movement = null) {
   if (!dbId) return;
   try {
     const m = movement || {};
     const stepsStr = Array.isArray(m.steps) ? m.steps.map(s => Number(s).toFixed(2)).join(',') : (m.steps || null);
-    await db.query(`UPDATE deriv_trades SET pnl=$1, outcome=$2, exit_price=$3, exit_reason=$4, peak_pnl=$5, fall_from_peak=$6, steps=$7, ticks=$8, time_sec=$9, high_price=$10, low_price=$11 WHERE id=$12;`, [pnl, outcome, exitPrice, exitReason, m.peakPnl ?? null, m.fallFromPeak ?? null, stepsStr, m.ticks ?? null, m.timeSec ?? null, m.high ?? null, m.low ?? null, dbId]);
+    await db.query(`UPDATE deriv_trades SET pnl=$1, outcome=$2, exit_price=$3, exit_reason=$4, peak_pnl=$5, fall_from_peak=$6, steps=$7, ticks=$8, time_sec=$9, high_price=$10, low_price=$11, lowest_pnl=$12 WHERE id=$13;`, [pnl, outcome, exitPrice, exitReason, m.peakPnl ?? null, m.fallFromPeak ?? null, stepsStr, m.ticks ?? null, m.timeSec ?? null, m.high ?? null, m.low ?? null, m.lowestPnl ?? null, dbId]);
   } catch (e) { console.error('Failed updating Deriv trade:', e.message); }
 }
 async function getRecentTradesFromDb(limit = 50) { const res = await db.query(`SELECT id, trade_number AS "tradeNumber", trade_date AS "date", entry_price AS "entryPrice", exit_price AS "exitPrice", qty, pnl_usdt AS "pnlUsdt", outcome, reason, closed_at AS "closedAt" FROM trade_journal ORDER BY id DESC LIMIT $1;`, [limit]); return res.rows; }
-// V14.7.8 - Returns movement{} for board
+// V14.7.9 - Returns movement{} for board, now includes lowestPnl
 async function getRecentDerivTrades(limit = 50) {
-  const res = await db.query(`SELECT id, trade_number AS "tradeNumber", trade_date AS "date", symbol, type, stake, entry_price AS "entryPrice", exit_price AS "exitPrice", pnl, outcome, contract_id AS "contractId", closed_at AS "closedAt", exit_reason AS "exitReason", peak_pnl AS "peakPnl", fall_from_peak AS "fallFromPeak", steps, ticks, time_sec AS "timeSec", high_price AS "highPrice", low_price AS "lowPrice" FROM deriv_trades ORDER BY id DESC LIMIT $1;`, [limit]);
-  return res.rows.map(r => ({ ...r, movement: { peakPnl: r.peakPnl, fallFromPeak: r.fallFromPeak, steps: r.steps ? r.steps.split(',').map(s => Number(s)) : [], ticks: r.ticks, timeSec: r.timeSec, high: r.highPrice, low: r.lowPrice } }));
+  const res = await db.query(`SELECT id, trade_number AS "tradeNumber", trade_date AS "date", symbol, type, stake, entry_price AS "entryPrice", exit_price AS "exitPrice", pnl, outcome, contract_id AS "contractId", closed_at AS "closedAt", exit_reason AS "exitReason", peak_pnl AS "peakPnl", fall_from_peak AS "fallFromPeak", lowest_pnl AS "lowestPnl", steps, ticks, time_sec AS "timeSec", high_price AS "highPrice", low_price AS "lowPrice" FROM deriv_trades ORDER BY id DESC LIMIT $1;`, [limit]);
+  return res.rows.map(r => ({ ...r, movement: { peakPnl: r.peakPnl, fallFromPeak: r.fallFromPeak, lowestPnl: r.lowestPnl, steps: r.steps ? r.steps.split(',').map(s => Number(s)) : [], ticks: r.ticks, timeSec: r.timeSec, high: r.highPrice, low: r.lowPrice } }));
 }
 async function getDailyReport(dateStr) { const res = await db.query(`SELECT COUNT(*)::int AS trades, COALESCE(SUM(pnl_usdt),0)::float AS total_pnl, COALESCE(SUM(CASE WHEN outcome='WIN' THEN 1 ELSE 0 END),0)::int AS wins, COALESCE(SUM(CASE WHEN outcome='LOSS' THEN 1 ELSE 0 END),0)::int AS losses, COALESCE(SUM(CASE WHEN pnl_usdt>0 THEN pnl_usdt ELSE 0 END),0)::float AS gross_win, COALESCE(SUM(CASE WHEN pnl_usdt<0 THEN pnl_usdt ELSE 0 END),0)::float AS gross_loss FROM trade_journal WHERE trade_date = $1;`, [dateStr]); const r = res.rows[0]; return { date: dateStr, trades: r.trades, wins: r.wins, losses: r.losses, winRate: r.trades ? Number(((r.wins / r.trades) * 100).toFixed(1)) : 0, totalPnlUsdt: Number(r.total_pnl.toFixed(4)), grossWin: Number(r.gross_win.toFixed(4)), grossLoss: Number(r.gross_loss.toFixed(4)), verdict: r.total_pnl > 0 ? 'WIN DAY' : r.total_pnl < 0 ? 'LOSS DAY' : 'NO TRADES / BREAKEVEN' }; }
 async function getDerivDailyReport(dateStr) { const res = await db.query(`SELECT COUNT(*)::int AS trades, COALESCE(SUM(pnl),0)::float AS total_pnl, COALESCE(SUM(CASE WHEN outcome='WIN' THEN 1 ELSE 0 END),0)::int AS wins, COALESCE(SUM(CASE WHEN outcome='LOSS' THEN 1 ELSE 0 END),0)::int AS losses FROM deriv_trades WHERE trade_date = $1 AND outcome IN ('WIN','LOSS');`, [dateStr]); const r = res.rows[0]; return { date: dateStr, trades: r.trades, wins: r.wins, losses: r.losses, winRate: r.trades ? Number(((r.wins / r.trades) * 100).toFixed(1)) : 0, totalPnl: Number(r.total_pnl.toFixed(4)), verdict: r.total_pnl > 0 ? 'WIN DAY' : r.total_pnl < 0 ? 'LOSS DAY' : 'NO TRADES / BREAKEVEN' }; }
@@ -205,8 +207,8 @@ async function runTradingCycle() {
 // ---- Routes ----
 function requireAdminAuth(req, res, next) { const secret = process.env.ADMIN_SECRET; if (!secret) return res.status(500).json({ error: 'ADMIN_SECRET is not configured on the server.' }); const headerSecret = req.headers['x-admin-secret'] || req.headers['x-admin-key']; const authHeader = req.headers['authorization']; const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null; const queryKey = req.query.key || req.query.adminKey; const provided = headerSecret || bearerToken || queryKey; if (!provided || provided !== secret) return res.status(401).json({ error: 'Unauthorized: invalid or missing admin secret.' }); next(); }
 
-// FIX V14.7.8: Root route labels now match deriv.js V14.7.8
-app.get('/', (req, res) => { res.json({ service: 'SOL + Deriv R_100 Bot - V14.7.8 - SOL DIP -0.5% + DERIV MULT ONLY x40 Stake $1.00 + Session +$2/-$1 + Daily +$5/-$3 + WEEKLY REPORT + TRADE MOVEMENT', network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE', derivMode: DERIV_MODE, derivSymbol: DERIV_DEFAULTS.SYMBOL, derivTransport: 'Price: Public WS R_100 only + Ping 25s | Trade: OTP WS Proposal (underlying_symbol) -> Buy (proposal_id) -> Sell (int contract_id) | Results: WS Sell profit first, balance-diff backup', status: state.isRunning ? 'RUNNING' : 'PAUSED', dateWAT: state.currentDate, lastPrice: state.lastPrice, inPosition: state.inPosition, referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice, deriv: deriv }); });
+// FIX V14.7.9: Root route labels now match deriv.js V14.7.9
+app.get('/', (req, res) => { res.json({ service: 'SOL + Deriv R_100 Bot - V14.7.9 - SOL DIP -0.5% + DERIV MULT ONLY x40 Stake $1.00 + Session +$2/-$1 + Daily +$5/-$3 + WEEKLY REPORT + TRADE MOVEMENT + LOWEST PnL', network: USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE', derivMode: DERIV_MODE, derivSymbol: DERIV_DEFAULTS.SYMBOL, derivTransport: 'Price: Public WS R_100 only + Ping 25s | Trade: OTP WS Proposal (underlying_symbol) -> Buy (proposal_id) -> Sell (int contract_id) | Results: WS Sell profit first, balance-diff backup', status: state.isRunning ? 'RUNNING' : 'PAUSED', dateWAT: state.currentDate, lastPrice: state.lastPrice, inPosition: state.inPosition, referencePrice: state.referencePrice, buyTargetPrice: state.buyTargetPrice, deriv: deriv }); });
 
 app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
   try {
@@ -224,8 +226,8 @@ app.get('/api/admin/dashboard', requireAdminAuth, async (req, res) => {
       liveProfit, trailing, hardSellInfo: trailing, dropGuard, floorGuard, ceilingGuard, accountBalance,
       statsToday: { trades: state.tradesToday, wins: state.winsToday, losses: state.lossesToday, consecutiveLosses: state.consecutiveLosses, dailyPnlUsdt: state.dailyPnlUsdt },
       dailyReport, derivDailyReport, weeklyReport, derivWeeklyReport, combinedWeeklyReport, trades, logs: state.logs,
-      // FIX V14.7.8: Dashboard deriv now shows Session + MULT + Movement fields
-      deriv: { enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE, transport: 'Price: Public WS R_100 only + Ping 25s | Trade: OTP WS Proposal (underlying_symbol) -> Buy -> Sell (int) | MULT ONLY x40', pollCount: deriv.pollCount, lastPollAt: deriv.lastPollAt, lastPollError: deriv.lastPollError, symbol: DERIV_DEFAULTS.SYMBOL, loginid: deriv.loginid, balance: deriv.balance, currency: deriv.currency, lastPrice: deriv.lastPrice, referencePrice: deriv.referencePrice, inTrade: deriv.inTrade, currentType: deriv.currentType, currentContractId: deriv.currentContractId, stake: DERIV_DEFAULTS.STAKE, currentStake: deriv.currentStake, multiplier: DERIV_DEFAULTS.MULTIPLIER, duration: 'MULT - until Stop -$0.30 / STEP LOCK $0.05', entryPrice: deriv.entryPrice, livePnl: deriv.livePnl, peakPnl: deriv.peakPnl, stepLockLevel: deriv.stepLockLevel, tradePeakPrice: deriv.tradePeakPrice, tradeLowPrice: deriv.tradeLowPrice, tradeTickCount: deriv.tradeTickCount, tradePeakPnl: deriv.tradePeakPnl, tradeFallFromPeak: deriv.tradeFallFromPeak, tradeStepHistory: deriv.tradeStepHistory, tradeStartedAt: deriv.tradeStartedAt, tradeMode: deriv.tradeMode, stopLoss: DERIV_DEFAULTS.STOP_LOSS, sessionProfit: DERIV_DEFAULTS.SESSION_PROFIT, sessionLoss: DERIV_DEFAULTS.SESSION_LOSS, sessionId: deriv.sessionId, sessionEndsAt: deriv.sessionEndsAt, sessionPnl: deriv.sessionPnl, sessionTrades: deriv.sessionTrades, sessionWins: deriv.sessionWins, sessionLosses: deriv.sessionLosses, sessionStoppedReason: deriv.sessionStoppedReason, signal: deriv.lastSignal, lastResult: deriv.lastResult, tradesToday: deriv.tradesToday, winsToday: deriv.winsToday, lossesToday: deriv.lossesToday, consecutiveLosses: deriv.consecutiveLosses, dailyPnl: deriv.dailyPnl, cooldownUntil: deriv.cooldownUntil, isRunning: deriv.isRunning, dailyStoppedReason: deriv.dailyStoppedReason, trades: derivTrades, dailyReport: derivDailyReport },
+      // FIX V14.7.9: Dashboard deriv now shows Session + MULT + Movement + Lowest PnL fields
+      deriv: { enabled: deriv.enabled, connected: deriv.connected, mode: DERIV_MODE, transport: 'Price: Public WS R_100 only + Ping 25s | Trade: OTP WS Proposal (underlying_symbol) -> Buy -> Sell (int) | MULT ONLY x40', pollCount: deriv.pollCount, lastPollAt: deriv.lastPollAt, lastPollError: deriv.lastPollError, symbol: DERIV_DEFAULTS.SYMBOL, loginid: deriv.loginid, balance: deriv.balance, currency: deriv.currency, lastPrice: deriv.lastPrice, referencePrice: deriv.referencePrice, inTrade: deriv.inTrade, currentType: deriv.currentType, currentContractId: deriv.currentContractId, stake: DERIV_DEFAULTS.STAKE, currentStake: deriv.currentStake, multiplier: DERIV_DEFAULTS.MULTIPLIER, duration: 'MULT - until Stop -$0.30 / STEP LOCK $0.05', entryPrice: deriv.entryPrice, livePnl: deriv.livePnl, peakPnl: deriv.peakPnl, stepLockLevel: deriv.stepLockLevel, tradePeakPrice: deriv.tradePeakPrice, tradeLowPrice: deriv.tradeLowPrice, tradeTickCount: deriv.tradeTickCount, tradePeakPnl: deriv.tradePeakPnl, tradeFallFromPeak: deriv.tradeFallFromPeak, tradeLowestPnl: deriv.tradeLowestPnl, tradeStepHistory: deriv.tradeStepHistory, tradeStartedAt: deriv.tradeStartedAt, tradeMode: deriv.tradeMode, stopLoss: DERIV_DEFAULTS.STOP_LOSS, sessionProfit: DERIV_DEFAULTS.SESSION_PROFIT, sessionLoss: DERIV_DEFAULTS.SESSION_LOSS, sessionId: deriv.sessionId, sessionEndsAt: deriv.sessionEndsAt, sessionPnl: deriv.sessionPnl, sessionTrades: deriv.sessionTrades, sessionWins: deriv.sessionWins, sessionLosses: deriv.sessionLosses, sessionStoppedReason: deriv.sessionStoppedReason, signal: deriv.lastSignal, lastResult: deriv.lastResult, tradesToday: deriv.tradesToday, winsToday: deriv.winsToday, lossesToday: deriv.lossesToday, consecutiveLosses: deriv.consecutiveLosses, dailyPnl: deriv.dailyPnl, cooldownUntil: deriv.cooldownUntil, isRunning: deriv.isRunning, dailyStoppedReason: deriv.dailyStoppedReason, trades: derivTrades, dailyReport: derivDailyReport },
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -253,14 +255,14 @@ app.post('/api/admin/deriv/test-price', requireAdminAuth, async (req, res) => { 
 const PORT = process.env.PORT || 3000;
 initDatabase().then(() => console.log('Neon DB connected')).catch((err) => console.error('Database initialization failed, continuing with in-memory state:', err.message)).finally(() => {
   app.listen(PORT, async () => {
-    // FIX V14.7.8: Startup log now matches deriv.js V14.7.8
-    addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.7.8 MULT ONLY x40 Stake $1.00 OTP WS Proposal->Buy | Session +$2/-$1 | Daily +$5/-$3 | Stop -$0.30 | STEP LOCK $0.05 / Buffer $0.01 - SOL DIP BUY -0.5% (30s) | Cooldown 15m | SOL HARD SELL 1 +0.8%`);
+    // FIX V14.7.9: Startup log now matches deriv.js V14.7.9
+    addLog(`Server started on port ${PORT} (${USE_BINANCE_TESTNET ? 'BINANCE_TESTNET' : 'BINANCE_LIVE'}) + DERIV ${DERIV_MODE.toUpperCase()} R_100 V14.7.9 MULT ONLY x40 Stake $1.00 OTP WS Proposal->Buy | Session +$2/-$1 | Daily +$5/-$3 | Stop -$0.30 | STEP LOCK $0.05 / Buffer $0.01 + LOWEST PnL - SOL DIP BUY -0.5% (30s) | Cooldown 15m | SOL HARD SELL 1 +0.8%`);
     await syncBinanceTime();
     runTradingCycle();
     setInterval(runTradingCycle, DEFAULTS.POLL_INTERVAL_MS);
     setInterval(syncBinanceTime, 60 * 60 * 1000);
     if (DERIV_TOKEN) {
-      addDerivLog(`V14.7.8 started. Price via Public WS + JSON Ping 25s, Trade via OTP WS Proposal->Buy MULT ONLY x40 Stake $1.00. AppID: ${DERIV_APP_ID || '(missing)'} Account: ${DERIV_ACCOUNT_ID || '(missing)'}`);
+      addDerivLog(`V14.7.9 started. Price via Public WS + JSON Ping 25s, Trade via OTP WS Proposal->Buy MULT ONLY x40 Stake $1.00. AppID: ${DERIV_APP_ID || '(missing)'} Account: ${DERIV_ACCOUNT_ID || '(missing)'}`);
       connectDerivPublic();
     } else { addDerivLog('No DERIV_TOKEN - Deriv disabled.'); }
   });
