@@ -12,7 +12,6 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import pg from 'pg';
 import { deriv, DERIV_DEFAULTS, DERIV_TOKEN, DERIV_MODE, DERIV_APP_ID, DERIV_ACCOUNT_ID, setDerivDeps, setDerivState, connectDerivPublic, resetDerivDaily } from './deriv.js';
-
 dotenv.config();
 const { Pool } = pg;
 const app = express();
