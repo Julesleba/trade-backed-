@@ -1,12 +1,11 @@
 // ==========================================
-// deriv.js - V14.7.4 - PROPER FIX: SERVER-CLOSED DETECTION + NO INFINITE RETRY
-// Changes vs V14.7.3 ONLY:
-// 1. connectDerivTradeWs(): reuse open+authorized WS, skip OTP if already connected. Stops OTP 429 spam.
-// 2. proposal_open_contract: NO LONGER ignored. If is_sold=1 for our contract, store serverClosedInfo.
-// 3. derivCloseTrade(): Check portfolio BEFORE sell. If contract not in portfolio -> settle as ALREADY_CLOSED, no sell, no retry.
-// 4. derivWsSell(): Returns {__alreadyClosed:true} on ContractNotFound. derivCloseTrade settles it, clears inTrade, no retry loop. Real failures retry max 2x.
-// 5. Server-closed PnL: use Deriv profit from proposal_open_contract if present, else calcLivePnl capped -$1.00. Never fake $0.
-// UNTOUCHED: LOCK $0.10, Stop -$0.30, No record clear on deploy, Entry Streak 3 Move 0.5, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes.
+// deriv.js - V14.7.5 - PROPER FIX: SERVER-CLOSED DETECTION + NO INFINITE RETRY + PORTFOLIO NULL FIX
+// Changes vs V14.7.4 ONLY:
+// 1. derivFetchOpenContractIds(): returns null on error/fail = "don't know", NOT [] = "no contracts".
+//    Prevents false ALREADY_CLOSED settle when portfolio fetch fails with 429/error.
+// 2. derivCloseTrade(): only settles ALREADY_CLOSED if openIds !== null. If null, skips check and tries real sell.
+// 3. freshStartOnDeploy(): treats null as [] so deploy doesn't crash.
+// UNTOUCHED: Everything else from V14.7.4 - LOCK $0.10, Stop -$0.30, No record clear on deploy, Entry Streak 3 Move 0.5, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes.
 // ==========================================
 import WebSocket from 'ws';
 
@@ -98,29 +97,30 @@ export async function resetDerivDaily(newDateStr) {
 async function freshStartOnDeploy() {
   if (bootFreshDone) return;
   bootFreshDone = true;
-  log(`V14.7.4 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
+  log(`V14.7.5 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
   try {
-    const openIds = await derivFetchOpenContractIds();
-    log(`V14.7.4 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
+    const openIdsRaw = await derivFetchOpenContractIds();
+    const openIds = openIdsRaw || [];
+    log(`V14.7.5 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
     for (const id of openIds) {
       const balBefore = await derivFetchBalance();
       const sold = await derivWsSell(id);
       await new Promise((r) => setTimeout(r, 4000));
       const balAfter = await derivFetchBalance();
       const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-      log(`V14.7.4 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
+      log(`V14.7.5 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
     }
     if (deriv.inTrade && deriv.currentContractId && !openIds.includes(Number(deriv.currentContractId))) {
-      log(`V14.7.4 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
+      log(`V14.7.5 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
     }
-  } catch (e) { log(`V14.7.4 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
+  } catch (e) { log(`V14.7.5 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
   const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
   deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0;
   derivClosing = false;
   deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V14.7.4 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Stop -$0.30 | LOCK $0.10`);
+  log(`V14.7.5 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Stop -$0.30 | LOCK $0.10`);
   try { await deps.saveDerivToDb(); } catch {}
 }
 let derivPublicWs = null; let derivPublicReconnect = null;
@@ -233,7 +233,6 @@ async function connectDerivTradeWsViaUrl(wsUrl, appIdLabel, otpToken) {
     ws.on('message', (data) => {
       let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
       if (msg.msg_type === 'ping' || msg.msg_type === 'pong') return;
-      // FIX V14.7.4: DO NOT ignore proposal_open_contract. Deriv uses it to say "I closed it".
       if (msg.msg_type === 'proposal_open_contract' && msg.proposal_open_contract) {
         const poc = msg.proposal_open_contract;
         const pocId = Number(poc.contract_id);
@@ -254,7 +253,6 @@ async function connectDerivTradeWsViaUrl(wsUrl, appIdLabel, otpToken) {
     ws.on('error', (err) => { log(`Trade WS error AppID=${appIdLabel}: ${err.message}`); });
   });
 }
-// FIX V14.7.4: Reuse WS if already open+authorized - skip OTP, stops 429 spam
 async function connectDerivTradeWs() {
   if (derivTradeWs && derivTradeWs.readyState === WebSocket.OPEN && derivTradeWsAuthorized) return derivTradeWs;
   try { const { wsUrl, otpToken } = await derivGetTradeWsUrlViaOtp(); return await connectDerivTradeWsViaUrl(wsUrl, String(DERIV_APP_ID), otpToken); }
@@ -299,12 +297,12 @@ async function derivFetchOpenContractIds() {
   try {
     await connectDerivTradeWs();
     const res = await derivTradeWsSend({ portfolio: 1 });
+    if (res?.error) { log(`Portfolio fetch: ${res.error.code} - ${res.error.message} (UNKNOWN - will try real sell, NOT assuming closed)`); return null; }
     const contracts = res?.portfolio?.contracts || res?.portfolio || [];
     const ids = [];
     if (Array.isArray(contracts)) { for (const c of contracts) { const id = c?.contract_id || c?.id; if (id && Number.isInteger(Number(id))) ids.push(Number(id)); } }
-    if (res?.error) log(`Portfolio fetch: ${res.error.code} - ${res.error.message} (will still try saved contract)`);
     return ids;
-  } catch (e) { log(`Portfolio fetch failed: ${e.message} - will still try saved contract`); if (deriv.inTrade && deriv.currentContractId) return [Number(deriv.currentContractId)]; return []; }
+  } catch (e) { log(`Portfolio fetch failed: ${e.message} - UNKNOWN, will try real sell (NOT assuming closed)`); return null; }
 }
 function calcLivePnl(currentPrice) {
   if (!deriv.entryPrice || !deriv.currentType) return 0;
@@ -321,7 +319,6 @@ function derivClearAfterTrade() {
   if (!deriv.cooldownUntil || waitUntil > deriv.cooldownUntil) deriv.cooldownUntil = waitUntil;
   log(`Cleared tick history after trade - waiting 15s before scanning again`);
 }
-// Shared settle: called by derivCloseTrade for normal + already-closed + server-closed
 async function derivSettleTrade({ pnl, exitReason, exitPrice, dbTradeId, balanceBefore, balanceAfter }) {
   const win = pnl > 0; const outcome = win ? 'WIN' : 'LOSS';
   const contractType = deriv.currentType; const entryPrice = deriv.entryPrice; const contractId = deriv.currentContractId;
@@ -347,7 +344,6 @@ async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
   const contractId = deriv.currentContractId; const contractType = deriv.currentType; const entryPrice = deriv.entryPrice;
   const balanceBefore = await derivFetchBalance();
   log(`Closing ${contractType} Contract ${contractId} (int ${Number(contractId)}) MULT ONLY x40 | Reason ${exitReason} | Entry ${entryPrice} -> Exit ${exitPrice} | Bal before ${balanceBefore} ${deriv.lastBalanceError ? '| BalErr: ' + deriv.lastBalanceError : ''}`);
-  // FIX 1: If Deriv already told us via proposal_open_contract that it closed, settle WITHOUT sell
   if (deriv.serverClosedInfo && Number(deriv.serverClosedInfo.contractId) === Number(contractId)) {
     const serverPnl = Number.isFinite(Number(deriv.serverClosedInfo.profit)) ? Number(Number(deriv.serverClosedInfo.profit).toFixed(4)) : calcLivePnl(exitPrice);
     log(`Settling SERVER-CLOSED contract ${contractId} without sell | Deriv profit $${serverPnl} | Reason ${exitReason}_SERVER_CLOSED`);
@@ -356,10 +352,9 @@ async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
     await derivSettleTrade({ pnl: serverPnl, exitReason: exitReason + '_SERVER_CLOSED', exitPrice, dbTradeId, balanceBefore, balanceAfter });
     return;
   }
-  // FIX 2: Check portfolio BEFORE sell - if not there, Deriv already closed it
   try {
     const openIds = await derivFetchOpenContractIds();
-    if (!openIds.includes(Number(contractId))) {
+    if (openIds !== null && !openIds.includes(Number(contractId))) {
       log(`Portfolio check: Contract ${contractId} NOT in portfolio (${openIds.join(', ') || 'none'}) - already closed by Deriv server SL. Settling without sell, NO retry.`);
       const pnlAlready = calcLivePnl(exitPrice);
       await new Promise((r) => setTimeout(r, 1000));
@@ -367,9 +362,9 @@ async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
       await derivSettleTrade({ pnl: pnlAlready, exitReason: exitReason + '_ALREADY_CLOSED_BY_DERIV', exitPrice, dbTradeId, balanceBefore, balanceAfter });
       return;
     }
+    if (openIds === null) { log(`Portfolio check UNKNOWN (fetch failed) - NOT assuming closed, will try real sell.`); }
   } catch (e) { log(`Portfolio pre-check failed (will still try sell once): ${e.message}`); }
   const sellData = await derivWsSell(contractId);
-  // FIX 3: ContractNotFound = already closed, settle, NO retry loop
   if (sellData && sellData.__alreadyClosed) {
     log(`SELL: Contract ${contractId} ContractNotFound - already closed by Deriv. Settling, NOT retrying.`);
     const pnlAlready = calcLivePnl(exitPrice);
@@ -379,7 +374,6 @@ async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
     return;
   }
   if (!sellData) {
-    // FIX 4: Real failure - retry MAX 2 times, then force-clear to never stuck forever
     deriv.closeRetryCount = (deriv.closeRetryCount || 0) + 1;
     if (deriv.closeRetryCount >= 2) {
       log(`SELL FAILED ${deriv.closeRetryCount}x for ${contractId} - MAX RETRIES reached. Force-clearing inTrade to avoid stuck loop. Settling with live estimate.`);
@@ -414,7 +408,6 @@ async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
 async function checkMultipliersExit(currentPrice) {
   if (!deriv.inTrade || !deriv.entryPrice) return;
   if (derivClosing) return;
-  // FIX: If Deriv already closed it via proposal_open_contract, settle immediately, don't wait for SL/LOCK
   if (deriv.serverClosedInfo && Number(deriv.serverClosedInfo.contractId) === Number(deriv.currentContractId)) {
     log(`Server-closed detected on tick: Contract ${deriv.currentContractId} already sold by Deriv | Profit $${deriv.serverClosedInfo.profit} | Settling now.`);
     await derivCloseTrade('SERVER_CLOSED', currentPrice, deriv._dbTradeId);
