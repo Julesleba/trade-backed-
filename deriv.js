@@ -1,10 +1,9 @@
 // ==========================================
 // deriv.js - V14.7.9 - STEP LOCK + FULL TRADE MOVEMENT + LOWEST PnL / DIP
-// Changes vs V14.7.8 ONLY:
-// 1. Added tradeLowestPnl - worst PnL during trade (dip before peak). Was NOT tracked, so wins looked like they only went up.
-// 2. movement now includes lowestPnl. TRADE MOVEMENT log now shows Lowest PnL + Dip.
-// 3. Version labels V14.7.8 -> V14.7.9
-// UNTOUCHED: Everything else from V14.7.8 - STEP LOCK $0.05 / Buffer $0.01, Stop -$0.30, No record clear on deploy, Entry Streak 3 Move 0.5, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes, SERVER-CLOSED DETECTION + NO INFINITE RETRY + PORTFOLIO NULL FIX.
+// Changes vs V14.7.9 (previous file) ONLY:
+// 1. STOP_LOSS: 0.30 -> 0.05
+// 2. All Stop logs / exit reasons: STOP_LOSS_-0.30 -> STOP_LOSS_-0.05, Stop -$0.30 -> Stop -$0.05
+// UNTOUCHED: Everything else - STEP LOCK $0.05 / Buffer $0.01, Lowest PnL / Dip, No record clear on deploy, Entry Streak 3 Move 0.5, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes, SERVER-CLOSED DETECTION + NO INFINITE RETRY + PORTFOLIO NULL FIX.
 // ==========================================
 import WebSocket from 'ws';
 
@@ -28,7 +27,7 @@ export const DERIV_DEFAULTS = {
   DAILY_PROFIT: 5.00,
   SESSION_LOSS: 1.00,
   SESSION_PROFIT: 2.00,
-  STOP_LOSS: 0.30,
+  STOP_LOSS: 0.05,
   LOCK_AT: 0.10,
   LOCK_ARM_ABOVE: 0.10,
   LOCK_STEP: 0.05,
@@ -125,7 +124,7 @@ async function freshStartOnDeploy() {
   deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V14.7.9 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Stop -$0.30 | STEP LOCK $0.05 / Buffer $0.01`);
+  log(`V14.7.9 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Stop -$0.05 | STEP LOCK $0.05 / Buffer $0.01`);
   try { await deps.saveDerivToDb(); } catch {}
 }
 let derivPublicWs = null; let derivPublicReconnect = null;
@@ -431,7 +430,7 @@ async function checkMultipliersExit(currentPrice) {
   // V14.7.9 - Track lowest PnL (dip) - the part we were missing
   if (livePnl < (deriv.tradeLowestPnl ?? 0)) deriv.tradeLowestPnl = livePnl;
   deriv.tradeFallFromPeak = Number(((deriv.tradePeakPnl || 0) - livePnl).toFixed(4));
-  if (livePnl <= -Math.abs(DERIV_DEFAULTS.STOP_LOSS)) { log(`STOP LOSS hit: Live PnL $${livePnl} <= -$${DERIV_DEFAULTS.STOP_LOSS} | Entry ${deriv.entryPrice} -> Now ${currentPrice} | Closing ${deriv.currentType} MULT ONLY x40`); await derivCloseTrade('STOP_LOSS_-0.30', currentPrice, deriv._dbTradeId); return; }
+  if (livePnl <= -Math.abs(DERIV_DEFAULTS.STOP_LOSS)) { log(`STOP LOSS hit: Live PnL $${livePnl} <= -$${DERIV_DEFAULTS.STOP_LOSS} | Entry ${deriv.entryPrice} -> Now ${currentPrice} | Closing ${deriv.currentType} MULT ONLY x40`); await derivCloseTrade('STOP_LOSS_-0.05', currentPrice, deriv._dbTradeId); return; }
   if (deriv.peakPnl >= DERIV_DEFAULTS.LOCK_AT) {
     const step = DERIV_DEFAULTS.LOCK_STEP;
     const buffer = DERIV_DEFAULTS.LOCK_BUFFER;
@@ -465,7 +464,7 @@ export async function derivPlaceTrade(contractType, tickPrice) {
     deriv.tradesToday += 1; const tradeNumber = deriv.tradesToday;
     const dbTradeId = await deps.insertDerivTrade({ tradeNumber, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr, symbol: DERIV_DEFAULTS.SYMBOL, type: contractType, stake: deriv.currentStake, entryPrice: tickPrice, exitPrice: tickPrice, pnl: 0, outcome: 'PLACED', contractId: String(deriv.currentContractId), closedAt: new Date().toISOString() });
     deriv._dbTradeId = dbTradeId;
-    log(`Bought ${contractType} Contract ${deriv.currentContractId} (int) via OTP WS Proposal->Buy Proposal=${bought.proposalId} MULT ONLY x40 Stake $${deriv.currentStake} | Entry ${tickPrice} | Monitoring: Stop -$0.30, STEP LOCK $0.05 / Buffer $0.01`);
+    log(`Bought ${contractType} Contract ${deriv.currentContractId} (int) via OTP WS Proposal->Buy Proposal=${bought.proposalId} MULT ONLY x40 Stake $${deriv.currentStake} | Entry ${tickPrice} | Monitoring: Stop -$0.05, STEP LOCK $0.05 / Buffer $0.01`);
     await deps.saveDerivToDb();
   } catch (e) {
     log(`Trade fail MULT ONLY x40 - NO FALLBACK: ${e.message} | Will wait for next signal.`);
