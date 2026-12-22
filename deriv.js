@@ -1,10 +1,10 @@
 // ==========================================
-// deriv.js - V14.7.9 - STEP LOCK + FULL TRADE MOVEMENT + LOWEST PnL / DIP
-// Changes vs previous V14.7.9 ONLY:
-// 1. REMOVED Deriv server Stop Loss: proposal NO LONGER sends limit_order: { stop_loss }
-//    Deriv will NOT auto-close. ONLY our bot closes at -$0.05.
-// 2. STOP_LOSS: 0.05 kept for OUR bot check only (checkMultipliersExit)
-// UNTOUCHED: Everything else - STEP LOCK $0.05 / Buffer $0.01, Lowest PnL / Dip, No record clear on deploy, Entry Streak 3 Move 0.5, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes, SERVER-CLOSED DETECTION + NO INFINITE RETRY + PORTFOLIO NULL FIX.
+// deriv.js - V14.8.0 - STEP LOCK $0.03 + FULL TRADE MOVEMENT + LOWEST PnL / DIP
+// Changes vs V14.7.9 ONLY:
+// 1. STEP LOCK: LOCK_AT 0.10 -> 0.03, LOCK_ARM_ABOVE 0.10 -> 0.03, LOCK_STEP 0.05 -> 0.03
+//    LOCK_BUFFER kept at 0.01. First lock = $0.02, then $0.05, $0.08, etc.
+// 2. Version bump V14.7.9 -> V14.8.0 + log lines updated to $0.03
+// UNTOUCHED: Everything else - Bot Stop -$0.05 ONLY (NO Deriv server SL), Lowest PnL / Dip, No record clear on deploy, Entry Streak 3 Move 0.5, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes, SERVER-CLOSED DETECTION + NO INFINITE RETRY + PORTFOLIO NULL FIX.
 // WARNING: If bot disconnects while in trade, trade can run to -$1.00 because Deriv has no SL.
 // ==========================================
 import WebSocket from 'ws';
@@ -30,9 +30,9 @@ export const DERIV_DEFAULTS = {
   SESSION_LOSS: 1.00,
   SESSION_PROFIT: 2.00,
   STOP_LOSS: 0.05,
-  LOCK_AT: 0.10,
-  LOCK_ARM_ABOVE: 0.10,
-  LOCK_STEP: 0.05,
+  LOCK_AT: 0.03,
+  LOCK_ARM_ABOVE: 0.03,
+  LOCK_STEP: 0.03,
   LOCK_BUFFER: 0.01,
   COOLDOWN_MINUTES: 15,
   POLL_MS: Number(process.env.DERIV_POLL_MS || 2000),
@@ -103,30 +103,30 @@ export async function resetDerivDaily(newDateStr) {
 async function freshStartOnDeploy() {
   if (bootFreshDone) return;
   bootFreshDone = true;
-  log(`V14.7.9 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
+  log(`V14.8.0 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
   try {
     const openIdsRaw = await derivFetchOpenContractIds();
     const openIds = openIdsRaw || [];
-    log(`V14.7.9 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
+    log(`V14.8.0 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
     for (const id of openIds) {
       const balBefore = await derivFetchBalance();
       const sold = await derivWsSell(id);
       await new Promise((r) => setTimeout(r, 4000));
       const balAfter = await derivFetchBalance();
       const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-      log(`V14.7.9 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
+      log(`V14.8.0 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
     }
     if (deriv.inTrade && deriv.currentContractId && !openIds.includes(Number(deriv.currentContractId))) {
-      log(`V14.7.9 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
+      log(`V14.8.0 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
     }
-  } catch (e) { log(`V14.7.9 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
+  } catch (e) { log(`V14.8.0 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
   const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
   deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0;
   derivClosing = false;
   deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V14.7.9 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.05 ONLY (NO Deriv server SL) | STEP LOCK $0.05 / Buffer $0.01`);
+  log(`V14.8.0 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.05 ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.01`);
   try { await deps.saveDerivToDb(); } catch {}
 }
 let derivPublicWs = null; let derivPublicReconnect = null;
@@ -459,13 +459,13 @@ export async function derivPlaceTrade(contractType, tickPrice) {
   try {
     const balanceBefore = await derivFetchBalance();
     const label = contractType === 'MULTUP' ? 'BUY UP (MULTUP x40) MULT ONLY' : 'BUY DOWN (MULTDOWN x40) MULT ONLY';
-    log(`${label} | Stake $${deriv.currentStake} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | R_100 @ ${tickPrice} | Bot Stop -$${DERIV_DEFAULTS.STOP_LOSS} ONLY (NO Deriv server SL) | STEP LOCK $0.05 / Buffer $0.01 (from $0.10) | OTP WS Proposal->Buy MULT ONLY x40 | Bal before: ${balanceBefore ?? 'unknown'} ${deriv.lastBalanceError ? '| BalErr: ' + deriv.lastBalanceError : ''}`);
+    log(`${label} | Stake $${deriv.currentStake} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | R_100 @ ${tickPrice} | Bot Stop -$${DERIV_DEFAULTS.STOP_LOSS} ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.01 (from $0.03) | OTP WS Proposal->Buy MULT ONLY x40 | Bal before: ${balanceBefore ?? 'unknown'} ${deriv.lastBalanceError ? '| BalErr: ' + deriv.lastBalanceError : ''}`);
     const bought = await derivWsProposalBuyMult(contractType, tickPrice);
     deriv.entryPrice = tickPrice; deriv.lastTradePrice = tickPrice; deriv.currentContractId = bought.contractId; deriv.tradeMode = 'MULT_WS'; deriv.currentStake = bought.stake || deriv.currentStake; deriv.tradePeakPrice = tickPrice; deriv.tradeLowPrice = tickPrice;
     deriv.tradesToday += 1; const tradeNumber = deriv.tradesToday;
     const dbTradeId = await deps.insertDerivTrade({ tradeNumber, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr, symbol: DERIV_DEFAULTS.SYMBOL, type: contractType, stake: deriv.currentStake, entryPrice: tickPrice, exitPrice: tickPrice, pnl: 0, outcome: 'PLACED', contractId: String(deriv.currentContractId), closedAt: new Date().toISOString() });
     deriv._dbTradeId = dbTradeId;
-    log(`Bought ${contractType} Contract ${deriv.currentContractId} (int) via OTP WS Proposal->Buy Proposal=${bought.proposalId} MULT ONLY x40 Stake $${deriv.currentStake} | Entry ${tickPrice} | Monitoring: Bot Stop -$0.05 ONLY (NO Deriv server SL), STEP LOCK $0.05 / Buffer $0.01`);
+    log(`Bought ${contractType} Contract ${deriv.currentContractId} (int) via OTP WS Proposal->Buy Proposal=${bought.proposalId} MULT ONLY x40 Stake $${deriv.currentStake} | Entry ${tickPrice} | Monitoring: Bot Stop -$0.05 ONLY (NO Deriv server SL), STEP LOCK $0.03 / Buffer $0.01`);
     await deps.saveDerivToDb();
   } catch (e) {
     log(`Trade fail MULT ONLY x40 - NO FALLBACK: ${e.message} | Will wait for next signal.`);
