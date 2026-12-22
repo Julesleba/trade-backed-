@@ -1,15 +1,12 @@
 // ==========================================
-// deriv.js - V14.8.4 - SOL/USD + ENTRY 0.15% + STOP -$0.15 + LOCK $0.03 / BUFFER $0.02 + REAL PnL
-// Changes vs V14.8.3 ONLY:
-// 1. SYMBOL: R_100 -> crySOLUSD (real crypto, 24/7)
-// 2. ENTRY: MIN_MOVE 0.5 absolute -> MIN_MOVE_PCT 0.15% (0.15% of price over 3 ticks)
-// 3. STOP_LOSS: 0.10 -> 0.15
-// 4. LOCK_AT: 0.01 -> 0.03, LOCK_STEP: 0.01 -> 0.03, LOCK_BUFFER: 0.00 -> 0.02, LOCK_ARM_ABOVE: 0.01 -> 0.03
-//    First lock = $0.03 - $0.02 = $0.01, then $0.04, $0.07, etc. Sell when Live <= Lock
-// 5. FIX: subscribe 0 -> subscribe 1 (keeps Real PnL stream alive)
-// 6. FIX: Math.floor(peak/step) -> Math.floor((peak+1e-9)/step) (floating point fix)
-// 7. Version bump V14.8.3 -> V14.8.4
-// UNTOUCHED: Everything else - REAL PnL from Deriv (entry_spot + profit push, <3s fresh else calc fallback), Lowest PnL / Dip, No record clear on deploy, Entry Streak 3, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Error Fix, PnL sold_for fix, SOL, routes, SERVER-CLOSED DETECTION + NO INFINITE RETRY + PORTFOLIO NULL FIX.
+// deriv.js - V14.8.5 - AUTO-DISCOVER SOL SYMBOL + ENTRY 0.15% + STOP -$0.15 + LOCK $0.03 / BUFFER $0.02 + REAL PnL
+// Changes vs V14.8.4 ONLY:
+// 1. NO MORE HARDCODED SOL SYMBOL. On Public WS open, bot now sends active_symbols:'brief',
+//    finds SOL from Deriv's own list (underlying_symbol), logs it, and uses THAT for ticks + proposal.
+//    Fixes: SOLUSD InvalidSymbol + crySOLUSD InvalidSymbol.
+//    If NO SOL in Options API, logs full list and falls back to R_100 so bot keeps trading.
+// UNTOUCHED: Everything else - ENTRY 0.15%, STOP -$0.15, LOCK $0.03 / Buffer $0.02, REAL PnL,
+// subscribe 1, floor fix, Streak 3, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3.
 // WARNING: If bot disconnects while in trade, trade can run to -$1.00 because Deriv has no SL.
 // ==========================================
 import WebSocket from 'ws';
@@ -21,6 +18,7 @@ function maskToken(t) { const s = String(t || ''); if (s.length <= 8) return 'pa
 
 export const DERIV_DEFAULTS = {
   SYMBOL: 'crySOLUSD',
+  FALLBACK_SYMBOL: 'R_100',
   STAKE: Math.max(Number(process.env.DERIV_STAKE || 1.00), 1.00),
   MULTIPLIER: Number(process.env.DERIV_MULTIPLIER || 40),
   STREAK: 3,
@@ -51,6 +49,7 @@ export const DERIV_REST_BASE = (process.env.DERIV_REST_BASE || 'https://api.deri
 export const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 export const DERIV_WS_FALLBACK_APP_ID = '1089';
 function getLegacyTradeWsUrl(appId) { return `wss://ws.derivws.com/websockets/v3?app_id=${appId}`; }
+function getDerivSymbol() { return deriv.resolvedSymbol || DERIV_DEFAULTS.SYMBOL; }
 
 export let deriv = {
   isRunning: true, enabled: !!DERIV_TOKEN, connected: false, loginid: null, balance: 0, currency: 'USD',
@@ -72,6 +71,8 @@ export let deriv = {
   derivRealPnl: null,
   derivRealPnlAt: null,
   derivEntrySpot: null,
+  resolvedSymbol: null,
+  activeSymbols: [],
 };
 let derivClosing = false;
 let bootFreshDone = false;
@@ -112,48 +113,70 @@ export async function resetDerivDaily(newDateStr) {
 async function freshStartOnDeploy() {
   if (bootFreshDone) return;
   bootFreshDone = true;
-  log(`V14.8.4 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
+  log(`V14.8.5 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
   try {
     const openIdsRaw = await derivFetchOpenContractIds();
     const openIds = openIdsRaw || [];
-    log(`V14.8.4 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
+    log(`V14.8.5 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
     for (const id of openIds) {
       const balBefore = await derivFetchBalance();
       const sold = await derivWsSell(id);
       await new Promise((r) => setTimeout(r, 4000));
       const balAfter = await derivFetchBalance();
       const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-      log(`V14.8.4 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
+      log(`V14.8.5 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
     }
     if (deriv.inTrade && deriv.currentContractId && !openIds.includes(Number(deriv.currentContractId))) {
-      log(`V14.8.4 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
+      log(`V14.8.5 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
     }
-  } catch (e) { log(`V14.8.4 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
+  } catch (e) { log(`V14.8.5 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
   const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
   deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null;
   derivClosing = false;
   deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V14.8.4 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.15 ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 | REAL PnL from Deriv | crySOLUSD Entry 0.15%`);
+  log(`V14.8.5 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.15 ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 | REAL PnL from Deriv | Symbol AUTO-DISCOVER (was crySOLUSD guess) Entry 0.15%`);
   try { await deps.saveDerivToDb(); } catch {}
 }
 let derivPublicWs = null; let derivPublicReconnect = null;
+function subscribeDerivTicks(symbol) {
+  if (!derivPublicWs || derivPublicWs.readyState !== WebSocket.OPEN) return;
+  log(`Public WS open - subscribing ${symbol} ticks ONLY`);
+  try { derivPublicWs.send(JSON.stringify({ ticks: symbol, subscribe: 1, req_id: 1 })); } catch (e) { log('Subscribe fail: ' + e.message); }
+}
+function handleActiveSymbols(list) {
+  const arr = Array.isArray(list) ? list : [];
+  deriv.activeSymbols = arr.map(s => ({ code: s.underlying_symbol || s.symbol || '', name: s.underlying_symbol_name || s.display_name || '' }));
+  const solCandidates = deriv.activeSymbols.filter(s => /SOL/i.test(s.code) || /SOL/i.test(s.name));
+  log(`ACTIVE_SYMBOLS: got ${arr.length} symbols | SOL candidates: ${solCandidates.map(s => `${s.name} (${s.code})`).join(' | ') || 'NONE'}`);
+  if (solCandidates.length) {
+    // Prefer exact SOL/USD style, else first SOL
+    const exact = solCandidates.find(s => s.code.toUpperCase() === 'SOLUSD' || s.code.toUpperCase() === 'CRYSOLUSD' || /SOL\/USD/i.test(s.name) || /SOLANA/i.test(s.name)) || solCandidates[0];
+    deriv.resolvedSymbol = exact.code;
+    log(`SOL RESOLVED: using underlying_symbol="${exact.code}" name="${exact.name}" for ticks + proposal`);
+  } else {
+    deriv.resolvedSymbol = DERIV_DEFAULTS.FALLBACK_SYMBOL;
+    log(`NO SOL in Options active_symbols - FALLBACK to ${DERIV_DEFAULTS.FALLBACK_SYMBOL}. Full list: ${deriv.activeSymbols.map(s => s.code).join(', ').slice(0, 2000)}`);
+  }
+  subscribeDerivTicks(deriv.resolvedSymbol);
+}
 export function connectDerivPublic() {
   if (derivPublicWs && (derivPublicWs.readyState === WebSocket.OPEN || derivPublicWs.readyState === WebSocket.CONNECTING)) return;
   log(`Connecting public price WS: ${DERIV_PUBLIC_WS_URL} (no auth, no AppID)`);
   try { derivPublicWs = new WebSocket(DERIV_PUBLIC_WS_URL); } catch (e) { log('Public WS create fail: ' + e.message); schedulePublicReconnect(); return; }
   derivPublicWs.on('open', () => {
-    log(`Public WS open - subscribing ${DERIV_DEFAULTS.SYMBOL} ticks ONLY`);
-    try { derivPublicWs.send(JSON.stringify({ ticks: DERIV_DEFAULTS.SYMBOL, subscribe: 1, req_id: 1 })); } catch (e) { log('Subscribe fail: ' + e.message); }
+    log(`Public WS open - asking active_symbols first (to discover real SOL code)`);
+    try { derivPublicWs.send(JSON.stringify({ active_symbols: 'brief', req_id: 0 })); } catch (e) { log('active_symbols fail: ' + e.message); subscribeDerivTicks(getDerivSymbol()); }
     if (derivPublicWs._keepalive) clearInterval(derivPublicWs._keepalive);
     derivPublicWs._keepalive = setInterval(() => { try { if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) { derivPublicWs.send(JSON.stringify({ ping: 1, req_id: 999 })); try { derivPublicWs.ping(); } catch {} } } catch {} }, 25000);
   });
   derivPublicWs.on('message', async (data) => {
     let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
     if (msg.msg_type === 'ping' || msg.msg_type === 'pong') return;
+    if (msg.msg_type === 'active_symbols' && msg.active_symbols) { handleActiveSymbols(msg.active_symbols); return; }
     if (msg.msg_type === 'tick' && msg.tick) {
-      const sym = msg.tick.symbol || msg.echo_req?.ticks || DERIV_DEFAULTS.SYMBOL; if (sym !== DERIV_DEFAULTS.SYMBOL) return;
+      const sym = msg.tick.symbol || msg.echo_req?.ticks || getDerivSymbol(); if (sym !== getDerivSymbol()) return;
       const price = Number(msg.tick.quote); if (!Number.isFinite(price) || price <= 0) return;
       deriv.pollCount += 1; deriv.lastPollAt = Date.now(); deriv.lastPollError = null; deriv.connected = true; await onDerivPrice(price);
     }
@@ -308,11 +331,12 @@ async function connectDerivTradeWs() {
 }
 async function derivWsProposalBuyMult(contractType, tickPrice) {
   if (contractType !== 'MULTUP' && contractType !== 'MULTDOWN') throw new Error(`MULT ONLY: Invalid ${contractType} - CALL/PUT not allowed`);
-  log(`--- WS PROPOSAL->BUY MULT ONLY | Type=${contractType} | ${DERIV_DEFAULTS.SYMBOL} @ ${tickPrice} | NO CALL/PUT fallback ---`);
+  const sym = getDerivSymbol();
+  log(`--- WS PROPOSAL->BUY MULT ONLY | Type=${contractType} | ${sym} @ ${tickPrice} | NO CALL/PUT fallback ---`);
   await connectDerivTradeWs();
   const stakeForMult = Math.max(Number(DERIV_DEFAULTS.STAKE), 1.00);
-  const proposalPayload = { proposal: 1, amount: stakeForMult, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', underlying_symbol: DERIV_DEFAULTS.SYMBOL, multiplier: DERIV_DEFAULTS.MULTIPLIER };
-  log(`WS Proposal SEND: amount=${stakeForMult} contract_type=${contractType} underlying_symbol=${DERIV_DEFAULTS.SYMBOL} multiplier=${DERIV_DEFAULTS.MULTIPLIER} (x40) NO Deriv server SL - Bot SL -$0.15 only`);
+  const proposalPayload = { proposal: 1, amount: stakeForMult, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', underlying_symbol: sym, multiplier: DERIV_DEFAULTS.MULTIPLIER };
+  log(`WS Proposal SEND: amount=${stakeForMult} contract_type=${contractType} underlying_symbol=${sym} multiplier=${DERIV_DEFAULTS.MULTIPLIER} (x40) NO Deriv server SL - Bot SL -$0.15 only`);
   const proposalRes = await derivTradeWsSend(proposalPayload);
   if (proposalRes.error) throw new Error(`Proposal failed: ${proposalRes.error.code} - ${proposalRes.error.message}`);
   const proposalId = proposalRes.proposal?.id; if (!proposalId) throw new Error(`Proposal failed: no proposal id`);
@@ -505,7 +529,7 @@ export async function derivPlaceTrade(contractType, tickPrice) {
   try {
     const balanceBefore = await derivFetchBalance();
     const label = contractType === 'MULTUP' ? 'BUY UP (MULTUP x40) MULT ONLY' : 'BUY DOWN (MULTDOWN x40) MULT ONLY';
-    log(`${label} | Stake $${deriv.currentStake} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | ${DERIV_DEFAULTS.SYMBOL} @ ${tickPrice} | Bot Stop -$${DERIV_DEFAULTS.STOP_LOSS} ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 (from $0.03) | OTP WS Proposal->Buy MULT ONLY x40 | Bal before: ${balanceBefore ?? 'unknown'} ${deriv.lastBalanceError ? '| BalErr: ' + deriv.lastBalanceError : ''}`);
+    log(`${label} | Stake $${deriv.currentStake} | Multiplier x${DERIV_DEFAULTS.MULTIPLIER} | ${getDerivSymbol()} @ ${tickPrice} | Bot Stop -$${DERIV_DEFAULTS.STOP_LOSS} ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 (from $0.03) | OTP WS Proposal->Buy MULT ONLY x40 | Bal before: ${balanceBefore ?? 'unknown'} ${deriv.lastBalanceError ? '| BalErr: ' + deriv.lastBalanceError : ''}`);
     const bought = await derivWsProposalBuyMult(contractType, tickPrice);
     let realEntry = tickPrice;
     try {
@@ -521,7 +545,7 @@ export async function derivPlaceTrade(contractType, tickPrice) {
     } catch (e) { log(`REAL ENTRY fetch failed (will use tickPrice as fallback): ${e.message}`); }
     deriv.entryPrice = realEntry; deriv.derivEntrySpot = realEntry; deriv.lastTradePrice = realEntry; deriv.currentContractId = bought.contractId; deriv.tradeMode = 'MULT_WS'; deriv.currentStake = bought.stake || deriv.currentStake; deriv.tradePeakPrice = realEntry; deriv.tradeLowPrice = realEntry;
     deriv.tradesToday += 1; const tradeNumber = deriv.tradesToday;
-    const dbTradeId = await deps.insertDerivTrade({ tradeNumber, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr, symbol: DERIV_DEFAULTS.SYMBOL, type: contractType, stake: deriv.currentStake, entryPrice: realEntry, exitPrice: realEntry, pnl: 0, outcome: 'PLACED', contractId: String(deriv.currentContractId), closedAt: new Date().toISOString() });
+    const dbTradeId = await deps.insertDerivTrade({ tradeNumber, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr, symbol: getDerivSymbol(), type: contractType, stake: deriv.currentStake, entryPrice: realEntry, exitPrice: realEntry, pnl: 0, outcome: 'PLACED', contractId: String(deriv.currentContractId), closedAt: new Date().toISOString() });
     deriv._dbTradeId = dbTradeId;
     log(`Bought ${contractType} Contract ${deriv.currentContractId} (int) via OTP WS Proposal->Buy Proposal=${bought.proposalId} MULT ONLY x40 Stake $${deriv.currentStake} | Tick Entry ${tickPrice} | REAL Deriv Entry ${realEntry} | Monitoring: Bot Stop -$0.15 ONLY (NO Deriv server SL), STEP LOCK $0.03 / Buffer $0.02 | REAL PnL`);
     await deps.saveDerivToDb();
