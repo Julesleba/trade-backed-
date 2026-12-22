@@ -1,7 +1,7 @@
 // ==========================================
 // deriv.js - V14.8.4 - SOL/USD + ENTRY 0.15% + STOP -$0.15 + LOCK $0.03 / BUFFER $0.02 + REAL PnL
 // Changes vs V14.8.3 ONLY:
-// 1. SYMBOL: R_100 -> SOLUSD (real crypto, 24/7)
+// 1. SYMBOL: R_100 -> crySOLUSD (real crypto, 24/7)
 // 2. ENTRY: MIN_MOVE 0.5 absolute -> MIN_MOVE_PCT 0.15% (0.15% of price over 3 ticks)
 // 3. STOP_LOSS: 0.10 -> 0.15
 // 4. LOCK_AT: 0.01 -> 0.03, LOCK_STEP: 0.01 -> 0.03, LOCK_BUFFER: 0.00 -> 0.02, LOCK_ARM_ABOVE: 0.01 -> 0.03
@@ -20,7 +20,7 @@ function log(m) { if (deps && deps.addDerivLog) { deps.addDerivLog(m); } }
 function maskToken(t) { const s = String(t || ''); if (s.length <= 8) return 'pat_****'; return `pat_****${s.slice(-4)}`; }
 
 export const DERIV_DEFAULTS = {
-  SYMBOL: 'SOLUSD',
+  SYMBOL: 'crySOLUSD',
   STAKE: Math.max(Number(process.env.DERIV_STAKE || 1.00), 1.00),
   MULTIPLIER: Number(process.env.DERIV_MULTIPLIER || 40),
   STREAK: 3,
@@ -135,7 +135,7 @@ async function freshStartOnDeploy() {
   deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V14.8.4 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.15 ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 | REAL PnL from Deriv | SOLUSD Entry 0.15%`);
+  log(`V14.8.4 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.15 ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 | REAL PnL from Deriv | crySOLUSD Entry 0.15%`);
   try { await deps.saveDerivToDb(); } catch {}
 }
 let derivPublicWs = null; let derivPublicReconnect = null;
