@@ -1,12 +1,11 @@
 // ==========================================
-// deriv.js - V14.8.8 - cryETHUSD + ENTRY 0.15% + STOP -$0.15 + LOCK $0.03 / BUFFER $0.02 + REAL PnL + AUTO-DISCOVER FIX 2
-// Changes vs V14.8.7 ONLY:
-// 1. FIX: active_symbols parsing - was map(s => s.symbol) which returned undefined -> blank list ", , ," -> always fallback to R_100.
-//    Now tries s.symbol || s.underlying_symbol || s.underlying || s.name || s.display_name, plus string case.
-// 2. FIX: If ETH found under any name, use first ETH candidate, not only exact cryETHUSD / ETHUSD.
-// 3. FIX: Log raw sample of first 2 active_symbols so next debug shows real field name.
-// 4. Version bump V14.8.7 -> V14.8.8
-// UNTOUCHED: Everything else - SYMBOL cryETHUSD (auto-discover, fallback R_100), ENTRY 0.15%, STOP -$0.15, LOCK $0.03 / STEP $0.03 / BUFFER $0.02, Sell Live <= Lock, REAL PnL, Lowest PnL / Dip, No record clear, Streak 3, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Session +$2/-$1, Daily +$5/-$3, Balance Fix, sold_for fix, SERVER-CLOSED + NO INFINITE RETRY + PORTFOLIO NULL FIX.
+// deriv.js - V14.8.9 - cryETHUSD + ENTRY 0.04% + STOP -$0.15 + LOCK $0.03 / BUFFER $0.02 + REAL PnL + AUTO-DISCOVER
+// Changes vs V14.8.8 ONLY:
+// 1. MIN_MOVE_PCT: 0.15 -> 0.04. At ETH $1,564, 0.15% = $2.35 over 3 ticks, never happens. 0.04% = $0.62 over 3 ticks, happens all day.
+// 2. DAILY_PROFIT: 5.00 -> 0.50, DAILY_LOSS: 3.00 -> 1.00. $5/day impossible with $1 stake wins $0.01-$0.04.
+// 3. SESSION_PROFIT: 2.00 -> 0.30, SESSION_LOSS: 1.00 -> 0.50. Same reason, realistic targets for ETH $1 scalping.
+// 4. Version bump V14.8.8 -> V14.8.9
+// UNTOUCHED: Everything else - SYMBOL cryETHUSD (auto-discover, fallback R_100), STOP -$0.15, LOCK $0.03 / STEP $0.03 / BUFFER $0.02, Sell Live <= Lock, REAL PnL, Lowest PnL / Dip, No record clear, Streak 3, MULT ONLY x40 Stake $1.00, OTP WS, sell=int, Balance Fix, sold_for fix, SERVER-CLOSED + NO INFINITE RETRY + PORTFOLIO NULL FIX.
 // WARNING: If bot disconnects while in trade, trade can run to -$1.00 because Deriv has no SL.
 // ==========================================
 import WebSocket from 'ws';
@@ -24,15 +23,15 @@ export const DERIV_DEFAULTS = {
   STREAK: 3,
   EMA_PERIOD: 20,
   MIN_MOVE: 0.5,
-  MIN_MOVE_PCT: 0.15,
+  MIN_MOVE_PCT: 0.04,
   POST_TRADE_WAIT_MS: 15000,
   DURATION: 3,
   DURATION_UNIT: 't',
   MAX_CONSEC_LOSSES: 3,
-  DAILY_LOSS: 3.00,
-  DAILY_PROFIT: 5.00,
-  SESSION_LOSS: 1.00,
-  SESSION_PROFIT: 2.00,
+  DAILY_LOSS: 1.00,
+  DAILY_PROFIT: 0.50,
+  SESSION_LOSS: 0.50,
+  SESSION_PROFIT: 0.30,
   STOP_LOSS: 0.15,
   LOCK_AT: 0.03,
   LOCK_ARM_ABOVE: 0.03,
@@ -112,30 +111,30 @@ export async function resetDerivDaily(newDateStr) {
 async function freshStartOnDeploy() {
   if (bootFreshDone) return;
   bootFreshDone = true;
-  log(`V14.8.8 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
+  log(`V14.8.9 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
   try {
     const openIdsRaw = await derivFetchOpenContractIds();
     const openIds = openIdsRaw || [];
-    log(`V14.8.8 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
+    log(`V14.8.9 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
     for (const id of openIds) {
       const balBefore = await derivFetchBalance();
       const sold = await derivWsSell(id);
       await new Promise((r) => setTimeout(r, 4000));
       const balAfter = await derivFetchBalance();
       const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-      log(`V14.8.8 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
+      log(`V14.8.9 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN - balance fetch failed: ' + (deriv.lastBalanceError || '?')} (not counted in today's PnL)`);
     }
     if (deriv.inTrade && deriv.currentContractId && !openIds.includes(Number(deriv.currentContractId))) {
-      log(`V14.8.8 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
+      log(`V14.8.9 FRESH START: Saved inTrade contract ${deriv.currentContractId} NOT in portfolio - already closed by Deriv, clearing inTrade without sell`);
     }
-  } catch (e) { log(`V14.8.8 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
+  } catch (e) { log(`V14.8.9 FRESH START: Close-all failed (non-fatal, will still clear trade state): ${e.message}`); }
   const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
   deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null;
   derivClosing = false;
   deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V14.8.8 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.15 ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 | REAL PnL from Deriv | Symbol ${getSymbol()} Entry 0.15%`);
+  log(`V14.8.9 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Cleared only: open trade + cooldown + stops. Session ${deriv.sessionEndsAt} | Ready to trade MULT ONLY x40 Stake $1.00 | Bot Stop -$0.15 ONLY (NO Deriv server SL) | STEP LOCK $0.03 / Buffer $0.02 | REAL PnL from Deriv | Symbol ${getSymbol()} Entry 0.04%`);
   try { await deps.saveDerivToDb(); } catch {}
 }
 let derivPublicWs = null; let derivPublicReconnect = null; let publicSymbolDiscovered = false;
