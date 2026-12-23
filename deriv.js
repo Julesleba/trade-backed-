@@ -517,7 +517,7 @@ async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
     return;
   }
   deriv.closeRetryCount = 0;
-  await new Promise((r) => setTimeout(r, 4000));
+  await new Promise((r) => setTimeout(r, 800));
   const balanceAfter = await derivFetchBalance();
   let pnl = null;
   const sellObj = sellData || {};
