@@ -1,18 +1,19 @@
 // ==========================================
-// deriv.js - V15.2-SNAPBACK - Tiny Snapback / Fade - cryETHUSD - ETH 24/7
+// deriv.js - V15.3-SNAPBACK-SLOPE - Tiny Snapback / Fade - cryETHUSD - ETH 24/7
 // FLIPPED from V15.0 - SAME process, OPPOSITE bet:
 // V15.0 (Trend): Price > EMA + Breakout UP = MULTUP | Price < EMA + Breakout DOWN = MULTDOWN
-// V15.2-SNAPBACK (Fade): Price jumped UP too far too fast + tick back = MULTDOWN | Price dropped DOWN too far too fast + tick back = MULTUP
-// Strategy in 4 steps:
+// V15.3 (Fade): Price jumped UP too far too fast + tick back + EMA flat = MULTDOWN | Price dropped DOWN too far too fast + tick back + EMA flat = MULTUP
+// Strategy in 5 steps:
 // 1. VOLATILITY CHECK: Only trade if High-Low in last 15 ticks >= 0.06% (~$0.90). Sleep in dead/choppy hours.
 // 2. SNAPBACK DISTANCE: Price at least 0.07% from EMA20 (~$1.06 at ETH $1515). Rubber band stretched.
-// 3. SNAPBACK ENTRY ONLY (Breakout REMOVED):
-//    A) Jump UP at least $0.75 in 5 ticks + 1 tick back DOWN at least $0.10 towards EMA = MULTDOWN.
-//    B) Drop DOWN at least $0.75 in 5 ticks + 1 tick back UP at least $0.10 towards EMA = MULTUP.
-// 4. FAST PROTECTION: Bot Stop -$0.10 ONLY (NO Deriv server SL). STEP LOCK from +$0.03, Step $0.03, Buffer $0.02. Wait 20s before re-enter. NO time stop, NO auto close.
+// 3. EMA SLOPE BLOCK: EMA20 moved more than $0.75 in 20 ticks = trend strong, BLOCK fade against trend. EMA flat only.
+// 4. SNAPBACK ENTRY ONLY (Breakout REMOVED):
+//    A) Jump UP at least $0.75 in 5 ticks + 1 tick back DOWN at least $0.10 towards EMA + EMA not rising steep = MULTDOWN.
+//    B) Drop DOWN at least $0.75 in 5 ticks + 1 tick back UP at least $0.10 towards EMA + EMA not falling steep = MULTUP.
+// 5. FAST PROTECTION: Bot Stop -$0.10 ONLY (NO Deriv server SL). STEP LOCK from +$0.03, Step $0.03, Buffer $0.02. Wait 20s before re-enter. NO time stop, NO auto close.
 // Config: Stake $5.00 x100 (env DERIV_STAKE overrides, live is $1.00), Daily +$3.00 / -$2.00, Session +$0.30 / -$0.50, 3 losses = 15m pause
 // NEW: setDerivRisk({ stopLoss, lockAt, lockStep, lockBuffer }) - Admin buttons can change Stop Loss + Lock Profit live, defaults above. Saved to DB.
-// UNTOUCHED from V15.1: MULT ONLY, OTP WS Proposal->Buy, sell=int, REAL PnL from POC, REAL Entry Spot, tradeLowestPnl + FULL movement saved, Fresh Start KEEPS records, CLEAR DAILY LIMIT 1234, SERVER-CLOSED + NO INFINITE RETRY, PORTFOLIO NULL FIX, Balance Fix, sold_for fix
+// UNTOUCHED from V15.2: MULT ONLY, OTP WS Proposal->Buy, sell=int, REAL PnL from POC, REAL Entry Spot, tradeLowestPnl + FULL movement saved, Fresh Start KEEPS records, CLEAR DAILY LIMIT 1234, SERVER-CLOSED + NO INFINITE RETRY, PORTFOLIO NULL FIX, Balance Fix, sold_for fix
 // ==========================================
 import WebSocket from 'ws';
 
@@ -34,6 +35,8 @@ export const DERIV_DEFAULTS = {
   SNAPBACK_JUMP_TICKS: 5,
   SNAPBACK_JUMP_MIN: Number(process.env.DERIV_SNAPBACK_JUMP_MIN || 0.75),
   SNAPBACK_TICKBACK_MIN: Number(process.env.DERIV_SNAPBACK_TICKBACK_MIN || 0.10),
+  EMA_SLOPE_TICKS: 20,
+  EMA_SLOPE_MAX: Number(process.env.DERIV_EMA_SLOPE_MAX || 0.75),
   BREAKOUT_LOOKBACK: 10,
   POST_TRADE_WAIT_MS: 20000,
   DURATION: 3,
@@ -51,7 +54,7 @@ export const DERIV_DEFAULTS = {
   COOLDOWN_MINUTES: 15,
   POLL_MS: Number(process.env.DERIV_POLL_MS || 2000),
 };
-// ---- V15.2-SNAPBACK - LIVE RISK CONFIG - Admin buttons change these, defaults above ----
+// ---- V15.3-SNAPBACK-SLOPE - LIVE RISK CONFIG - Admin buttons change these, defaults above ----
 export function getDerivRisk() {
   return { stake: DERIV_DEFAULTS.STAKE, multiplier: DERIV_DEFAULTS.MULTIPLIER, stopLoss: DERIV_DEFAULTS.STOP_LOSS, lockAt: DERIV_DEFAULTS.LOCK_AT, lockStep: DERIV_DEFAULTS.LOCK_STEP, lockBuffer: DERIV_DEFAULTS.LOCK_BUFFER, dailyProfit: DERIV_DEFAULTS.DAILY_PROFIT, dailyLoss: DERIV_DEFAULTS.DAILY_LOSS };
 }
@@ -94,7 +97,7 @@ function getLegacyTradeWsUrl(appId) { return `wss://ws.derivws.com/websockets/v3
 
 export let deriv = {
   isRunning: true, enabled: !!DERIV_TOKEN, connected: false, loginid: null, balance: 0, currency: 'USD',
-  lastPrice: null, priceHistory: [], referencePrice: null, ema20: null, inTrade: false, currentContractId: null,
+  lastPrice: null, priceHistory: [], emaHistory: [], emaSlope: null, referencePrice: null, ema20: null, inTrade: false, currentContractId: null,
   currentType: null, currentStake: DERIV_DEFAULTS.STAKE, tradesToday: 0, winsToday: 0, lossesToday: 0,
   consecutiveLosses: 0, dailyPnl: 0, currentDate: '', cooldownUntil: null, lastResult: null, lastTickAt: null,
   lastSignal: null, lastPollAt: null, lastPollError: null, pollCount: 0, dailyStoppedReason: null,
@@ -113,6 +116,7 @@ let bootFreshDone = false;
 export function setDerivState(next) {
   if (next.risk) { try { setDerivRisk(next.risk); } catch {} delete next.risk; }
   deriv = { ...deriv, ...next };
+  if (!Array.isArray(deriv.emaHistory)) deriv.emaHistory = [];
 }
 export function getDerivState() { return { ...deriv, risk: getDerivRisk() }; }
 export function calcDerivEMA20(prices, prevEma) {
@@ -139,6 +143,11 @@ function updateEMA20(price) {
     deriv.ema20 = calcDerivEMA20([price], deriv.ema20);
   }
   deriv.ema20Value = deriv.ema20;
+  if (deriv.ema20 !== null && deriv.ema20 !== undefined) {
+    if (!Array.isArray(deriv.emaHistory)) deriv.emaHistory = [];
+    deriv.emaHistory.push(deriv.ema20); if (deriv.emaHistory.length > 200) deriv.emaHistory.shift();
+    deriv.emaSlope = deriv.emaHistory.length > DERIV_DEFAULTS.EMA_SLOPE_TICKS ? Number((deriv.ema20 - deriv.emaHistory[deriv.emaHistory.length - 1 - DERIV_DEFAULTS.EMA_SLOPE_TICKS]).toFixed(4)) : null;
+  }
   return deriv.ema20;
 }
 function getVolatilityPct() {
@@ -173,7 +182,7 @@ function resetSessionIfNeeded() {
 }
 export async function resetDerivDaily(newDateStr) {
   if (deriv.currentDate) { try { const y = await deps.getDerivDailyReport(deriv.currentDate); log(`DAILY REPORT DERIV ${y.date} | Trades: ${y.trades} | Wins: ${y.wins} | Losses: ${y.losses} | Total PnL: $${y.totalPnl} | ${y.verdict}`); } catch (e) {} }
-  deriv.currentDate = newDateStr; deriv.tradesToday = 0; deriv.winsToday = 0; deriv.lossesToday = 0; deriv.consecutiveLosses = 0; deriv.dailyPnl = 0; deriv.cooldownUntil = null; deriv.referencePrice = null; deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.dailyStoppedReason = null;
+  deriv.currentDate = newDateStr; deriv.tradesToday = 0; deriv.winsToday = 0; deriv.lossesToday = 0; deriv.consecutiveLosses = 0; deriv.dailyPnl = 0; deriv.cooldownUntil = null; deriv.referencePrice = null; deriv.priceHistory = []; deriv.emaHistory = []; deriv.emaSlope = null; deriv.ema20 = null; deriv.ema20Value = null; deriv.dailyStoppedReason = null;
   deriv.sessionId = ''; deriv.sessionPnl = 0; deriv.sessionTrades = 0; deriv.sessionWins = 0; deriv.sessionLosses = 0; deriv.sessionStoppedReason = null; deriv.sessionEndsAt = null;
   if (!deriv.inTrade) { deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; }
   derivClosing = false;
@@ -187,7 +196,7 @@ export async function clearDerivDailyLimit(code) {
   deriv.dailyPnl = 0; deriv.sessionPnl = 0; deriv.tradesToday = 0; deriv.winsToday = 0; deriv.lossesToday = 0;
   deriv.sessionTrades = 0; deriv.sessionWins = 0; deriv.sessionLosses = 0; deriv.consecutiveLosses = 0;
   deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
-  deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
+  deriv.priceHistory = []; deriv.emaHistory = []; deriv.emaSlope = null; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
   if (!deriv.inTrade) { deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.tradePeakPnl = 0; deriv.tradeLowestPnl = 0; deriv.tradeStepHistory = []; deriv.tradeFallFromPeak = 0; }
   derivClosing = false;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel;
@@ -198,26 +207,26 @@ export async function clearDerivDailyLimit(code) {
 async function freshStartOnDeploy() {
   if (bootFreshDone) return;
   bootFreshDone = true;
-  log(`V15.2-SNAPBACK FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
+  log(`V15.3-SNAPBACK-SLOPE FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
   try {
     const openIdsRaw = await derivFetchOpenContractIds();
     const openIds = openIdsRaw || [];
-    log(`V15.2-SNAPBACK FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
+    log(`V15.3-SNAPBACK-SLOPE FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
     for (const id of openIds) {
       const balBefore = await derivFetchBalance();
       const sold = await derivWsSell(id);
       await new Promise((r) => setTimeout(r, 4000));
       const balAfter = await derivFetchBalance();
       const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-      log(`V15.2-SNAPBACK FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted in today's PnL)`);
+      log(`V15.3-SNAPBACK-SLOPE FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted in today's PnL)`);
     }
-  } catch (e) { log(`V15.2-SNAPBACK FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+  } catch (e) { log(`V15.3-SNAPBACK-SLOPE FRESH START: Close-all failed (non-fatal): ${e.message}`); }
   const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
   deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null;
   derivClosing = false; deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
-  deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
+  deriv.priceHistory = []; deriv.emaHistory = []; deriv.emaSlope = null; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V15.2-SNAPBACK FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Session ${deriv.sessionEndsAt} | Ready V15.2-SNAPBACK Tiny Snapback x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Bot Stop -$${DERIV_DEFAULTS.STOP_LOSS} ONLY | STEP LOCK $${DERIV_DEFAULTS.LOCK_AT} / $${DERIV_DEFAULTS.LOCK_STEP} / $${DERIV_DEFAULTS.LOCK_BUFFER} | REAL PnL | Symbol ${getSymbol()} Vol 0.06% / 15 ticks + EMA20 Dist ${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% Jump $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN}/5ticks TickBack $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN}`);
+  log(`V15.3-SNAPBACK-SLOPE FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Session ${deriv.sessionEndsAt} | Ready V15.3 Tiny Snapback + EMA Slope x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Bot Stop -$${DERIV_DEFAULTS.STOP_LOSS} ONLY | STEP LOCK $${DERIV_DEFAULTS.LOCK_AT} / $${DERIV_DEFAULTS.LOCK_STEP} / $${DERIV_DEFAULTS.LOCK_BUFFER} | REAL PnL | Symbol ${getSymbol()} Vol 0.06% / 15 ticks + EMA20 Dist ${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% Jump $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN}/5ticks TickBack $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN} SlopeMax $${DERIV_DEFAULTS.EMA_SLOPE_MAX}/${DERIV_DEFAULTS.EMA_SLOPE_TICKS}ticks`);
   try { await deps.saveDerivToDb(); } catch {}
 }
 let derivPublicWs = null; let derivPublicReconnect = null; let publicSymbolDiscovered = false;
@@ -451,7 +460,7 @@ function getLivePnl(currentPrice) {
   return calcLivePnl(currentPrice);
 }
 function derivClearAfterTrade() {
-  deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
+  deriv.priceHistory = []; deriv.emaHistory = []; deriv.emaSlope = null; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
   const waitUntil = Date.now() + DERIV_DEFAULTS.POST_TRADE_WAIT_MS;
   if (!deriv.cooldownUntil || waitUntil > deriv.cooldownUntil) deriv.cooldownUntil = waitUntil;
   log(`Cleared tick history after trade - waiting 20s before scanning again`);
@@ -613,7 +622,7 @@ export async function onDerivPrice(price) {
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) return;
   if (deriv.sessionPnl <= -Math.abs(DERIV_DEFAULTS.SESSION_LOSS)) return;
   if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) return;
-  if (deriv.priceHistory.length < 21) { deriv.lastSignal = `Building history: ${deriv.priceHistory.length}/21 ticks - EMA20 + Vol 15 need data`; return; }
+  if (deriv.priceHistory.length < 41 || !Array.isArray(deriv.emaHistory) || deriv.emaHistory.length <= DERIV_DEFAULTS.EMA_SLOPE_TICKS) { deriv.lastSignal = `Building history: ${deriv.priceHistory.length}/41 ticks EMAHist ${Array.isArray(deriv.emaHistory) ? deriv.emaHistory.length : 0}/21 - EMA20 + Slope 20 + Vol 15 need data`; return; }
   // 1. VOLATILITY GATE - High-Low last 15 ticks >= 0.06%
   const volPct = getVolatilityPct();
   if (volPct === null || volPct < DERIV_DEFAULTS.VOLATILITY_MIN_PCT) { deriv.lastSignal = `VOL GATE BLOCKED: Vol ${volPct !== null ? volPct.toFixed(4) + '%' : '-'} < ${DERIV_DEFAULTS.VOLATILITY_MIN_PCT}% in last 15 ticks - sleeping, no trade`; return; }
@@ -624,7 +633,12 @@ export async function onDerivPrice(price) {
   const distPct = (dist / ema) * 100;
   const aboveFar = distPct >= DERIV_DEFAULTS.SNAPBACK_DIST_PCT;
   const belowFar = distPct <= -DERIV_DEFAULTS.SNAPBACK_DIST_PCT;
-  // 3. SNAPBACK JUMP + TICK BACK - jump measured in 5 ticks ending at previous tick, current tick is tick back
+  // 3. EMA SLOPE BLOCK - EMA rising steep blocks DOWN fade, EMA falling steep blocks UP fade
+  const emaSlope = deriv.emaSlope;
+  if (emaSlope === null || emaSlope === undefined) { deriv.lastSignal = `EMA SLOPE building - waiting`; return; }
+  const slopeUpSteep = emaSlope > DERIV_DEFAULTS.EMA_SLOPE_MAX;
+  const slopeDownSteep = emaSlope < -DERIV_DEFAULTS.EMA_SLOPE_MAX;
+  // 4. SNAPBACK JUMP + TICK BACK - jump measured in 5 ticks ending at previous tick, current tick is tick back
   const h7 = deriv.priceHistory.slice(-7);
   const prevPrice = h7[h7.length - 2];
   const jumpStart = h7[0];
@@ -632,17 +646,17 @@ export async function onDerivPrice(price) {
   const jumpDown = jumpStart - prevPrice;
   const tickBackDown = prevPrice - price;
   const tickBackUp = price - prevPrice;
-  const snapDown = aboveFar && jumpUp >= DERIV_DEFAULTS.SNAPBACK_JUMP_MIN && tickBackDown >= DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN;
-  const snapUp = belowFar && jumpDown >= DERIV_DEFAULTS.SNAPBACK_JUMP_MIN && tickBackUp >= DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN;
+  const snapDown = aboveFar && !slopeUpSteep && jumpUp >= DERIV_DEFAULTS.SNAPBACK_JUMP_MIN && tickBackDown >= DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN;
+  const snapUp = belowFar && !slopeDownSteep && jumpDown >= DERIV_DEFAULTS.SNAPBACK_JUMP_MIN && tickBackUp >= DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN;
   if (snapDown) {
     const kind = 'SNAPBACK_DOWN';
-    deriv.lastSignal = `${kind} | ${h7.map((p) => p.toFixed(2)).join(' -> ')} | Vol ${volPct.toFixed(4)}% | Price ${price.toFixed(2)} EMA20 ${ema.toFixed(2)} Dist ${distPct.toFixed(4)}% >= ${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% | JumpUp $${jumpUp.toFixed(2)}/5ticks >= $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN} | TickBackDown $${tickBackDown.toFixed(2)} >= $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN} -> SNAPBACK DOWN (MULTDOWN x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE})`;
+    deriv.lastSignal = `${kind} | ${h7.map((p) => p.toFixed(2)).join(' -> ')} | Vol ${volPct.toFixed(4)}% | Price ${price.toFixed(2)} EMA20 ${ema.toFixed(2)} Dist ${distPct.toFixed(4)}% >= ${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% | Slope $${emaSlope.toFixed(2)}/20ticks <= $${DERIV_DEFAULTS.EMA_SLOPE_MAX} FLAT | JumpUp $${jumpUp.toFixed(2)}/5ticks >= $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN} | TickBackDown $${tickBackDown.toFixed(2)} >= $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN} -> SNAPBACK DOWN (MULTDOWN x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE})`;
     await derivPlaceTrade('MULTDOWN', price, kind); return;
   }
   if (snapUp) {
     const kind = 'SNAPBACK_UP';
-    deriv.lastSignal = `${kind} | ${h7.map((p) => p.toFixed(2)).join(' -> ')} | Vol ${volPct.toFixed(4)}% | Price ${price.toFixed(2)} EMA20 ${ema.toFixed(2)} Dist ${distPct.toFixed(4)}% <= -${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% | JumpDown $${jumpDown.toFixed(2)}/5ticks >= $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN} | TickBackUp $${tickBackUp.toFixed(2)} >= $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN} -> SNAPBACK UP (MULTUP x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE})`;
+    deriv.lastSignal = `${kind} | ${h7.map((p) => p.toFixed(2)).join(' -> ')} | Vol ${volPct.toFixed(4)}% | Price ${price.toFixed(2)} EMA20 ${ema.toFixed(2)} Dist ${distPct.toFixed(4)}% <= -${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% | Slope $${emaSlope.toFixed(2)}/20ticks >= -$${DERIV_DEFAULTS.EMA_SLOPE_MAX} FLAT | JumpDown $${jumpDown.toFixed(2)}/5ticks >= $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN} | TickBackUp $${tickBackUp.toFixed(2)} >= $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN} -> SNAPBACK UP (MULTUP x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE})`;
     await derivPlaceTrade('MULTUP', price, kind); return;
   }
-  deriv.lastSignal = `WAIT SNAPBACK | Price ${price.toFixed(2)} EMA20 ${ema.toFixed(2)} Dist ${distPct.toFixed(4)}% need ${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% | Vol ${volPct.toFixed(4)}% OK | Last7 ${h7.map((p) => p.toFixed(2)).join(' -> ')} | JumpUp $${jumpUp.toFixed(2)} JumpDown $${jumpDown.toFixed(2)} need $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN}/5ticks | TickBackDown $${tickBackDown.toFixed(2)} TickBackUp $${tickBackUp.toFixed(2)} need $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN} - No Snapback match`;
+  deriv.lastSignal = `WAIT SNAPBACK | Price ${price.toFixed(2)} EMA20 ${ema.toFixed(2)} Dist ${distPct.toFixed(4)}% need ${DERIV_DEFAULTS.SNAPBACK_DIST_PCT}% | Slope $${emaSlope.toFixed(2)}/20ticks max $${DERIV_DEFAULTS.EMA_SLOPE_MAX} ${slopeUpSteep ? 'STEEP UP BLOCK DOWN' : slopeDownSteep ? 'STEEP DOWN BLOCK UP' : 'FLAT OK'} | Vol ${volPct.toFixed(4)}% OK | Last7 ${h7.map((p) => p.toFixed(2)).join(' -> ')} | JumpUp $${jumpUp.toFixed(2)} JumpDown $${jumpDown.toFixed(2)} need $${DERIV_DEFAULTS.SNAPBACK_JUMP_MIN}/5ticks | TickBackDown $${tickBackDown.toFixed(2)} TickBackUp $${tickBackUp.toFixed(2)} need $${DERIV_DEFAULTS.SNAPBACK_TICKBACK_MIN} - No Snapback match`;
 }
