@@ -1,10 +1,10 @@
 // ==========================================
 // deriv.js - V15.5-SNAPBACK-R100 - Tiny Snapback / Fade - R_100 Volatility 100
 // Same as V15.4, numbers loosened so signals actually fire (V15.4 = 1 signal / 58h):
-// 1. VOLATILITY: High-Low last 15 ticks >= 0.09%
-// 2. SNAPBACK DISTANCE: Price at least 0.09% from EMA20
+// 1. VOLATILITY: High-Low last 15 ticks >= 0.06%
+// 2. SNAPBACK DISTANCE: Price at least 0.05% from EMA20
 // 3. EMA SLOPE BLOCK: EMA20 moved more than 0.10% in 20 ticks = trend, BLOCK fade
-// 4. ENTRY: Jump at least 0.07% in 5 ticks + tick back at least 0.01% towards EMA
+// 4. ENTRY: Jump at least 0.04% in 5 ticks + tick back at least 0.01% towards EMA
 //    Jump UP + tick back DOWN = MULTDOWN | Drop DOWN + tick back UP = MULTUP
 // 5. Bot Stop only, STEP LOCK, wait 20s, NO time stop
 // Config: Stake $1 live x100, Daily +$3 / -$2, Session +$0.30 / -$0.50, 3 losses = 15m pause
@@ -23,10 +23,10 @@ export const DERIV_DEFAULTS = {
   STREAK: 3,
   EMA_PERIOD: 20,
   VOLATILITY_TICKS: 15,
-  VOLATILITY_MIN_PCT: Number(process.env.DERIV_VOL_MIN_PCT || 0.09),
-  SNAPBACK_DIST_PCT: Number(process.env.DERIV_SNAPBACK_DIST_PCT || 0.09),
+  VOLATILITY_MIN_PCT: Number(process.env.DERIV_VOL_MIN_PCT || 0.06),
+  SNAPBACK_DIST_PCT: Number(process.env.DERIV_SNAPBACK_DIST_PCT || 0.05),
   SNAPBACK_JUMP_TICKS: 5,
-  SNAPBACK_JUMP_MIN_PCT: Number(process.env.DERIV_SNAPBACK_JUMP_MIN_PCT || 0.07),
+  SNAPBACK_JUMP_MIN_PCT: Number(process.env.DERIV_SNAPBACK_JUMP_MIN_PCT || 0.04),
   SNAPBACK_TICKBACK_MIN_PCT: Number(process.env.DERIV_SNAPBACK_TICKBACK_MIN_PCT || 0.01),
   EMA_SLOPE_TICKS: 20,
   EMA_SLOPE_MAX_PCT: Number(process.env.DERIV_EMA_SLOPE_MAX_PCT || 0.10),
@@ -744,13 +744,13 @@ export async function onDerivPrice(price) {
     deriv.lastSignal = `Building history: ${deriv.priceHistory.length}/41 ticks EMAHist ${deriv.emaHistory?.length || 0}/21`;
     return;
   }
-  // 1. VOLATILITY GATE - R_100: 0.09%
+  // 1. VOLATILITY GATE - R_100: 0.06%
   const volPct = getVolatilityPct();
   if (volPct === null || volPct < DERIV_DEFAULTS.VOLATILITY_MIN_PCT) {
     deriv.lastSignal = `VOL GATE BLOCKED: Vol ${volPct !== null ? volPct.toFixed(4) + '%' : '-'} < ${DERIV_DEFAULTS.VOLATILITY_MIN_PCT}%`;
     return;
   }
-  // 2. EMA DISTANCE - R_100: 0.09%
+  // 2. EMA DISTANCE - R_100: 0.05%
   const ema = deriv.ema20;
   if (ema === null || ema === undefined) { deriv.lastSignal = 'EMA20 building'; return; }
   const distPct = ((price - ema) / ema) * 100;
@@ -761,7 +761,7 @@ export async function onDerivPrice(price) {
   const emaSlopePct = (deriv.emaSlope / ema) * 100;
   const slopeUpSteep = emaSlopePct > DERIV_DEFAULTS.EMA_SLOPE_MAX_PCT;
   const slopeDownSteep = emaSlopePct < -DERIV_DEFAULTS.EMA_SLOPE_MAX_PCT;
-  // 4. JUMP 0.07% in 5 ticks + TICK BACK 0.01%
+  // 4. JUMP 0.04% in 5 ticks + TICK BACK 0.01%
   const h7 = deriv.priceHistory.slice(-7);
   const prevPrice = h7[h7.length - 2];
   const jumpStart = h7[0];
