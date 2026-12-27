@@ -1,4 +1,3 @@
-
 // ==========================================
 // deriv.js - V16-STEP95 - Step Index 95% Peak - stpRNG
 // NO signal. Direction does not matter on Step Index, so it just alternates:
@@ -8,9 +7,9 @@
 // 4. PEAK MATH: Peak +2 steps (+$0.0204) before Stop -38 steps (-$0.3876) = 95% peak-first
 // 5. PROFIT LOCK 100%: First real PnL > $0, even +$0.001, close immediately same tick
 //    No waiting for fall, no step lock delay. Fallback calc needs > $0.0204 for commission
-// 6. STOP: Bot stop -$0.38 + Deriv server stop_loss 0.38 backup, no time stop
+// 6. STOP: Bot stop -$0.28 + Deriv server stop_loss 0.28 backup, no time stop
 // 7. WAIT: 20s after every trade before next entry
-// Config: Stake $1 x750, Daily +$3.00 / -$2.00, Session +$0.30 / -$0.50, 3 losses = 15m pause
+// Config: Stake $1 x750, Daily +$3.00 / -$2.00, Session +$0.30 / -$0.50, 3 losses = 5m pause
 // UNTOUCHED: MULT ONLY, OTP WS Proposal->Buy, sell=int, REAL PnL from POC, REAL Entry Spot,
 // tradeLowestPnl + FULL movement saved, Fresh Start KEEPS records, CLEAR DAILY LIMIT 1234,
 // SERVER-CLOSED + NO INFINITE RETRY, PORTFOLIO NULL FIX, Balance Fix, sold_for fix
@@ -40,12 +39,12 @@ export const DERIV_DEFAULTS = {
   DAILY_PROFIT: Number(process.env.DERIV_DAILY_PROFIT || 3.00),
   SESSION_LOSS: 0.50,
   SESSION_PROFIT: 0.30,
-  STOP_LOSS: Number(process.env.DERIV_STOP_LOSS || 0.38),
+  STOP_LOSS: Number(process.env.DERIV_STOP_LOSS || 0.28),
   LOCK_AT: Number(process.env.DERIV_LOCK_AT || 0.015),
   LOCK_ARM_ABOVE: Number(process.env.DERIV_LOCK_AT || 0.015),
   LOCK_STEP: Number(process.env.DERIV_LOCK_STEP || 0.01),
   LOCK_BUFFER: Number(process.env.DERIV_LOCK_BUFFER || 0.005),
-  COOLDOWN_MINUTES: 15,
+  COOLDOWN_MINUTES: 5,
   POLL_MS: Number(process.env.DERIV_POLL_MS || 2000),
 };
 // ---- V16-STEP95 - LIVE RISK CONFIG - Admin buttons change these, defaults above ----
@@ -470,7 +469,7 @@ async function derivSettleTrade({ pnl, exitReason, exitPrice, dbTradeId, balance
   log(`${outcome} ${contractType} MULT ONLY x${DERIV_DEFAULTS.MULTIPLIER} ${exitReason} | PnL $${pnl} | Entry ${entryPrice} -> Exit ${exitPrice} | Bal ${balanceBefore} -> ${balanceAfter} | Today: ${deriv.tradesToday} W:${deriv.winsToday} L:${deriv.lossesToday} Daily:$${deriv.dailyPnl} | Session ${deriv.sessionEndsAt}: PnL $${deriv.sessionPnl}`);
   log(`TRADE MOVEMENT: Entry ${entryPrice} | High ${deriv.tradePeakPrice} | Low ${deriv.tradeLowPrice} | Exit ${exitPrice} | Ticks ${deriv.tradeTickCount || 0} | Time ${durSec}s | Lowest $${deriv.tradeLowestPnl || 0} | Peak $${deriv.tradePeakPnl || 0} | Fell $${deriv.tradeFallFromPeak || 0} | Steps: ${(deriv.tradeStepHistory || []).map(s => '$' + s.toFixed(2)).join(' -> ') || 'none'} | Sold by: ${exitReason} | EntryKind: ${deriv.lastEntryKind || '-'}`);
   derivClearAfterTrade();
-  if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) { deriv.cooldownUntil = Date.now() + DERIV_DEFAULTS.COOLDOWN_MINUTES * 60 * 1000; deriv.cooldownReason = 'LOSS3'; log(`3 losses in a row - Deriv PAUSED 15m`); }
+  if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) { deriv.cooldownUntil = Date.now() + DERIV_DEFAULTS.COOLDOWN_MINUTES * 60 * 1000; deriv.cooldownReason = 'LOSS3'; log(`3 losses in a row - Deriv PAUSED 5m`); }
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) { deriv.sessionStoppedReason = 'PROFIT'; log(`Session profit +$${DERIV_DEFAULTS.SESSION_PROFIT} hit - PAUSED until next 2h session`); }
   if (deriv.sessionPnl <= -Math.abs(DERIV_DEFAULTS.SESSION_LOSS)) { deriv.sessionStoppedReason = 'LOSS'; log(`Session loss -$${DERIV_DEFAULTS.SESSION_LOSS} hit - PAUSED until next 2h session`); }
   if (deriv.dailyPnl >= DERIV_DEFAULTS.DAILY_PROFIT) { deriv.dailyStoppedReason = 'PROFIT'; log(`Daily profit +$${DERIV_DEFAULTS.DAILY_PROFIT} hit - STOPPED for today - PROFIT LOCKED`); }
