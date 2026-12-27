@@ -5,8 +5,8 @@
 // 2. ENTRY: Alternate MULTUP / MULTDOWN every trade, no EMA, no volatility, no breakout
 // 3. SIZE: Stake $1 x750, so 1 step = ~$0.0102 PnL
 // 4. PEAK MATH: Peak +2 steps (+$0.0204) before Stop -38 steps (-$0.3876) = 95% peak-first
-// 5. PROFIT LOCK 100%: First real PnL > $0, even +$0.001, close immediately same tick
-//    No waiting for fall, no step lock delay. Fallback calc needs > $0.0204 for commission
+// 5. PROFIT LOCK 100%: First calc tick PnL > $0.005, close immediately same tick
+//    No waiting for POC, no waiting for fall, no step lock delay
 // 6. STOP: Bot stop -$0.38 + Deriv server stop_loss 0.38 backup, no time stop
 // 7. WAIT: 20s after every trade before next entry
 // Config: Stake $1 x750, Daily +$3.00 / -$2.00, Session +$0.30 / -$0.50, 3 losses = 15m pause
@@ -549,8 +549,8 @@ async function checkMultipliersExit(currentPrice) {
   if (livePnl > (deriv.tradePeakPnl || 0)) deriv.tradePeakPnl = livePnl;
   if (livePnl < (deriv.tradeLowestPnl ?? 0)) deriv.tradeLowestPnl = livePnl;
   deriv.tradeFallFromPeak = Number(((deriv.tradePeakPnl || 0) - livePnl).toFixed(4));
-  const usingRealPnl = deriv.derivRealPnl !== null && deriv.derivRealPnlAt && (Date.now() - deriv.derivRealPnlAt) < 3000;
-  if ((usingRealPnl && livePnl > 0) || (!usingRealPnl && livePnl > 0.0204)) { log(`TAKE PROFIT IMMEDIATE 100% LOCK: Live $${livePnl} > $0 | Closing ${deriv.currentType} now same tick, no waiting for fall`); await derivCloseTrade(`TAKE_PROFIT_${livePnl.toFixed(4)}`, currentPrice, deriv._dbTradeId); return; }
+  const calcPnl = calcLivePnl(currentPrice);
+  if (calcPnl > 0.005) { log(`TAKE PROFIT IMMEDIATE 100% LOCK: Calc tick $${calcPnl} > $0.005 | Closing ${deriv.currentType} now same tick, no waiting for POC or fall`); await derivCloseTrade(`TAKE_PROFIT_${calcPnl.toFixed(4)}`, currentPrice, deriv._dbTradeId); return; }
   if (livePnl <= -Math.abs(risk.stopLoss)) { log(`STOP LOSS hit: Live $${livePnl} <= -$${risk.stopLoss} | Entry ${deriv.entryPrice} -> Now ${currentPrice} | Closing ${deriv.currentType}`); await derivCloseTrade(`STOP_LOSS_-${Number(risk.stopLoss).toFixed(2)}`, currentPrice, deriv._dbTradeId); return; }
   if (deriv.peakPnl >= risk.lockAt) {
     const step = risk.lockStep; const buffer = risk.lockBuffer;
