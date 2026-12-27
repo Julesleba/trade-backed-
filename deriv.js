@@ -5,8 +5,8 @@
 // 2. ENTRY: Alternate MULTUP / MULTDOWN every trade, no EMA, no volatility, no breakout
 // 3. SIZE: Stake $1 x750, so 1 step = ~$0.0102 PnL
 // 4. PEAK MATH: Peak +2 steps (+$0.0204) before Stop -38 steps (-$0.3876) = 95% peak-first
-// 5. PROFIT LOCK 100% COMBINED: Calc tick PnL > $0.0204 OR real POC PnL > $0,
-//    whichever sees profit first, close immediately same tick, no waiting for fall
+// 5. PROFIT LOCK 100%: First real PnL > $0, even +$0.001, close immediately same tick
+//    No waiting for fall, no step lock delay. Fallback calc needs > $0.0204 for commission
 // 6. STOP: Bot stop -$0.38 + Deriv server stop_loss 0.38 backup, no time stop
 // 7. WAIT: 20s after every trade before next entry
 // Config: Stake $1 x750, Daily +$3.00 / -$2.00, Session +$0.30 / -$0.50, 3 losses = 15m pause
@@ -216,7 +216,7 @@ function freshStartOnDeploy() {
   derivClosing = false; deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V16-STEP95 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Session ${deriv.sessionEndsAt} | Ready Step95 x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Bot+Deriv Stop -$${DERIV_DEFAULTS.STOP_LOSS} | PROFIT LOCK 100% COMBINED Calc>$0.0204 OR POC>$0 | REAL PnL | Symbol ${getSymbol()} Alternate UP/DOWN, NO EMA, NO Vol`);
+  log(`V16-STEP95 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Session ${deriv.sessionEndsAt} | Ready Step95 x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Bot+Deriv Stop -$${DERIV_DEFAULTS.STOP_LOSS} | PROFIT LOCK 100% >$0 immediate | REAL PnL | Symbol ${getSymbol()} Alternate UP/DOWN, NO EMA, NO Vol`);
   try { await deps.saveDerivToDb(); } catch {}
   bootFreshDone = true;
   })();
@@ -549,9 +549,8 @@ async function checkMultipliersExit(currentPrice) {
   if (livePnl > (deriv.tradePeakPnl || 0)) deriv.tradePeakPnl = livePnl;
   if (livePnl < (deriv.tradeLowestPnl ?? 0)) deriv.tradeLowestPnl = livePnl;
   deriv.tradeFallFromPeak = Number(((deriv.tradePeakPnl || 0) - livePnl).toFixed(4));
-  const calcPnl = calcLivePnl(currentPrice);
-  const realPnl = (deriv.derivRealPnl !== null && deriv.derivRealPnlAt && (Date.now() - deriv.derivRealPnlAt) < 3000) ? Number(deriv.derivRealPnl) : null;
-  if (calcPnl > 0.0204 || (realPnl !== null && realPnl > 0)) { log(`TAKE PROFIT IMMEDIATE 100% LOCK COMBINED: Calc $${calcPnl} | Real POC $${realPnl} | Closing ${deriv.currentType} now same tick, whichever saw profit first`); await derivCloseTrade(`TAKE_PROFIT_${calcPnl.toFixed(4)}`, currentPrice, deriv._dbTradeId); return; }
+  const usingRealPnl = deriv.derivRealPnl !== null && deriv.derivRealPnlAt && (Date.now() - deriv.derivRealPnlAt) < 3000;
+  if ((usingRealPnl && livePnl > 0) || (!usingRealPnl && livePnl > 0.0204)) { log(`TAKE PROFIT IMMEDIATE 100% LOCK: Live $${livePnl} > $0 | Closing ${deriv.currentType} now same tick, no waiting for fall`); await derivCloseTrade(`TAKE_PROFIT_${livePnl.toFixed(4)}`, currentPrice, deriv._dbTradeId); return; }
   if (livePnl <= -Math.abs(risk.stopLoss)) { log(`STOP LOSS hit: Live $${livePnl} <= -$${risk.stopLoss} | Entry ${deriv.entryPrice} -> Now ${currentPrice} | Closing ${deriv.currentType}`); await derivCloseTrade(`STOP_LOSS_-${Number(risk.stopLoss).toFixed(2)}`, currentPrice, deriv._dbTradeId); return; }
   if (deriv.peakPnl >= risk.lockAt) {
     const step = risk.lockStep; const buffer = risk.lockBuffer;
@@ -577,7 +576,7 @@ export async function derivPlaceTrade(contractType, tickPrice, entryKind = 'UNKN
   await deps.saveDerivToDb();
   try {
     const balanceBefore = await derivFetchBalance();
-    log(`${contractType === 'MULTUP' ? `BUY UP (MULTUP x${DERIV_DEFAULTS.MULTIPLIER})` : `BUY DOWN (MULTDOWN x${DERIV_DEFAULTS.MULTIPLIER})`} | EntryKind ${entryKind} | Stake $${deriv.currentStake} | x${DERIV_DEFAULTS.MULTIPLIER} | ${getSymbol()} @ ${tickPrice} | Bot+Deriv Stop -$${deriv.tradeRisk.stopLoss} | PROFIT LOCK 100% COMBINED Calc>$0.0204 OR POC>$0 | Bal before: ${balanceBefore ?? 'unknown'}`);
+    log(`${contractType === 'MULTUP' ? `BUY UP (MULTUP x${DERIV_DEFAULTS.MULTIPLIER})` : `BUY DOWN (MULTDOWN x${DERIV_DEFAULTS.MULTIPLIER})`} | EntryKind ${entryKind} | Stake $${deriv.currentStake} | x${DERIV_DEFAULTS.MULTIPLIER} | ${getSymbol()} @ ${tickPrice} | Bot+Deriv Stop -$${deriv.tradeRisk.stopLoss} | PROFIT LOCK 100% >$0 immediate | Bal before: ${balanceBefore ?? 'unknown'}`);
     const bought = await derivWsProposalBuyMult(contractType, tickPrice);
     nextDirection = contractType === 'MULTUP' ? 'MULTDOWN' : 'MULTUP';
     deriv.currentContractId = bought.contractId;
@@ -597,7 +596,7 @@ export async function derivPlaceTrade(contractType, tickPrice, entryKind = 'UNKN
     deriv.tradesToday += 1; const tradeNumber = deriv.tradesToday;
     const dbTradeId = await deps.insertDerivTrade({ tradeNumber, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr, symbol: getSymbol(), type: contractType, stake: deriv.currentStake, entryPrice: realEntry, exitPrice: realEntry, pnl: 0, outcome: 'PLACED', contractId: String(deriv.currentContractId), closedAt: new Date().toISOString() });
     deriv._dbTradeId = dbTradeId;
-    log(`Bought ${contractType} Contract ${deriv.currentContractId} | Tick ${tickPrice} | REAL Entry ${realEntry} | EntryKind ${entryKind} | Monitoring: Bot+Deriv Stop -$${deriv.tradeRisk.stopLoss}, PROFIT LOCK 100% COMBINED Calc>$0.0204 OR POC>$0`);
+    log(`Bought ${contractType} Contract ${deriv.currentContractId} | Tick ${tickPrice} | REAL Entry ${realEntry} | EntryKind ${entryKind} | Monitoring: Bot+Deriv Stop -$${deriv.tradeRisk.stopLoss}, PROFIT LOCK 100% >$0 immediate`);
     await deps.saveDerivToDb();
     return true;
   } catch (e) {
@@ -627,6 +626,6 @@ export async function onDerivPrice(price) {
   // V16-STEP95 ENTRY: NO EMA, NO volatility, NO breakout. Alternate direction only.
   const contractType = nextDirection;
   const kind = contractType === 'MULTUP' ? 'STEP95_ALT_UP' : 'STEP95_ALT_DOWN';
-  deriv.lastSignal = `${kind} | Step ${price.toFixed(1)} | ${contractType} x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Stop -$${DERIV_DEFAULTS.STOP_LOSS} | Profit Calc>$0.0204 OR POC>$0 close immediate | Next will be ${contractType === 'MULTUP' ? 'MULTDOWN' : 'MULTUP'}`;
+  deriv.lastSignal = `${kind} | Step ${price.toFixed(1)} | ${contractType} x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Stop -$${DERIV_DEFAULTS.STOP_LOSS} | Profit >$0 close immediate | Next will be ${contractType === 'MULTUP' ? 'MULTDOWN' : 'MULTUP'}`;
   await derivPlaceTrade(contractType, price, kind);
 }
