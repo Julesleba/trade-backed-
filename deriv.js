@@ -1,16 +1,13 @@
 // ==========================================
-// deriv.js - V16-STEP95 - Step Index 95% Peak - stpRNG
-// NO signal. Direction does not matter on Step Index, so it just alternates:
-// 1. SYMBOL: Step Index (stpRNG), price moves in fixed 0.1 steps
-// 2. ENTRY: Alternate MULTUP / MULTDOWN every trade, no EMA, no volatility, no breakout
-// 3. SIZE: Stake $1 x750, so 1 step = ~$0.0102 PnL
-// 4. PEAK MATH: Peak +2 steps (+$0.0204) before Stop -38 steps (-$0.3876) = 95% peak-first
-// 5. PROFIT LOCK 100%: First real PnL > $0, even +$0.001, close immediately same tick
-//    No waiting for fall, no step lock delay. Fallback calc needs > $0.0204 for commission
-// 6. STOP: Bot stop -$0.28 + Deriv server stop_loss 0.28 backup, no time stop
-// 7. WAIT: 20s after every trade before next entry
-// Config: Stake $1 x750, Daily +$3.00 / -$2.00, Session +$0.30 / -$0.50, 3 losses = 5m pause
-// UNTOUCHED: MULT ONLY, OTP WS Proposal->Buy, sell=int, REAL PnL from POC, REAL Entry Spot,
+// deriv.js - V17-ACCU5 - Volatility 100 (1s) Accumulators - 1HZ100V
+// 1. SYMBOL: Volatility 100 (1s) Index (1HZ100V)
+// 2. ENTRY: ACCU only, no direction, no EMA, no volatility, no breakout
+// 3. SIZE: Stake $1, Growth Rate 5% (0.05)
+// 4. TAKE PROFIT: $0.10 server limit_order. 1 x 1.05^2 = $1.1025, closes after 2 ticks
+// 5. KNOCKOUT: Barrier touch = lose full $1 stake. No stop loss possible
+// 6. WAIT: 20s after every trade before next entry
+// Config: Stake $1, Growth 5%, TP $0.10, Daily +$1.00 / -$1.00, Session +$0.50 / -$1.00, 3 losses = 15m pause
+// UNTOUCHED SYSTEM: OTP WS Proposal->Buy, sell=int, REAL PnL from POC, REAL Entry Spot,
 // tradeLowestPnl + FULL movement saved, Fresh Start KEEPS records, CLEAR DAILY LIMIT 1234,
 // SERVER-CLOSED + NO INFINITE RETRY, PORTFOLIO NULL FIX, Balance Fix, sold_for fix
 // ==========================================
@@ -22,10 +19,12 @@ function log(m) { if (deps && deps.addDerivLog) { deps.addDerivLog(m); } }
 function maskToken(t) { const s = String(t || ''); if (s.length <= 8) return 'pat_****'; return `pat_****${s.slice(-4)}`; }
 
 export const DERIV_DEFAULTS = {
-  SYMBOL: 'stpRNG',
-  FALLBACK_SYMBOL: 'stpRNG',
+  SYMBOL: '1HZ100V',
+  FALLBACK_SYMBOL: '1HZ100V',
   STAKE: Math.max(Number(process.env.DERIV_STAKE || 1.00), 1.00),
-  MULTIPLIER: Number(process.env.DERIV_MULTIPLIER || 750),
+  MULTIPLIER: 1,
+  GROWTH_RATE: 0.05,
+  TAKE_PROFIT: 0.10,
   STREAK: 3,
   EMA_PERIOD: 20,
   VOLATILITY_TICKS: 15,
@@ -35,21 +34,21 @@ export const DERIV_DEFAULTS = {
   DURATION: 3,
   DURATION_UNIT: 't',
   MAX_CONSEC_LOSSES: 3,
-  DAILY_LOSS: Number(process.env.DERIV_DAILY_LOSS || 2.00),
-  DAILY_PROFIT: Number(process.env.DERIV_DAILY_PROFIT || 3.00),
-  SESSION_LOSS: 0.50,
-  SESSION_PROFIT: 0.30,
-  STOP_LOSS: Number(process.env.DERIV_STOP_LOSS || 0.28),
-  LOCK_AT: Number(process.env.DERIV_LOCK_AT || 0.015),
-  LOCK_ARM_ABOVE: Number(process.env.DERIV_LOCK_AT || 0.015),
-  LOCK_STEP: Number(process.env.DERIV_LOCK_STEP || 0.01),
-  LOCK_BUFFER: Number(process.env.DERIV_LOCK_BUFFER || 0.005),
-  COOLDOWN_MINUTES: 5,
+  DAILY_LOSS: Number(process.env.DERIV_DAILY_LOSS || 1.00),
+  DAILY_PROFIT: Number(process.env.DERIV_DAILY_PROFIT || 1.00),
+  SESSION_LOSS: 1.00,
+  SESSION_PROFIT: 0.50,
+  STOP_LOSS: 1.00,
+  LOCK_AT: 0.10,
+  LOCK_ARM_ABOVE: 0.10,
+  LOCK_STEP: 0.01,
+  LOCK_BUFFER: 0.005,
+  COOLDOWN_MINUTES: 15,
   POLL_MS: Number(process.env.DERIV_POLL_MS || 2000),
 };
-// ---- V16-STEP95 - LIVE RISK CONFIG - Admin buttons change these, defaults above ----
+// ---- V17-ACCU5 - LIVE RISK CONFIG - Admin buttons change these, defaults above ----
 export function getDerivRisk() {
-  return { stake: DERIV_DEFAULTS.STAKE, multiplier: DERIV_DEFAULTS.MULTIPLIER, stopLoss: DERIV_DEFAULTS.STOP_LOSS, lockAt: DERIV_DEFAULTS.LOCK_AT, lockStep: DERIV_DEFAULTS.LOCK_STEP, lockBuffer: DERIV_DEFAULTS.LOCK_BUFFER, dailyProfit: DERIV_DEFAULTS.DAILY_PROFIT, dailyLoss: DERIV_DEFAULTS.DAILY_LOSS };
+  return { stake: DERIV_DEFAULTS.STAKE, multiplier: DERIV_DEFAULTS.MULTIPLIER, growthRate: DERIV_DEFAULTS.GROWTH_RATE, takeProfit: DERIV_DEFAULTS.TAKE_PROFIT, stopLoss: DERIV_DEFAULTS.STOP_LOSS, lockAt: DERIV_DEFAULTS.LOCK_AT, lockStep: DERIV_DEFAULTS.LOCK_STEP, lockBuffer: DERIV_DEFAULTS.LOCK_BUFFER, dailyProfit: DERIV_DEFAULTS.DAILY_PROFIT, dailyLoss: DERIV_DEFAULTS.DAILY_LOSS };
 }
 export function setDerivRisk(next = {}) {
   const prev = getDerivRisk();
@@ -61,7 +60,7 @@ export function setDerivRisk(next = {}) {
   if (next.lockAt !== undefined) {
     const v = Number(next.lockAt);
     if (!Number.isFinite(v) || v <= 0 || v > 5) return { ok: false, error: 'Lock Profit must be 0.01 - 5.00' };
-    DERIV_DEFAULTS.LOCK_AT = Number(v.toFixed(4)); DERIV_DEFAULTS.LOCK_ARM_ABOVE = Number(v.toFixed(4));
+    DERIV_DEFAULTS.LOCK_AT = Number(v.toFixed(4)); DERIV_DEFAULTS.LOCK_ARM_ABOVE = Number(v.toFixed(4)); DERIV_DEFAULTS.TAKE_PROFIT = Number(v.toFixed(4));
   }
   if (next.lockStep !== undefined) {
     const v = Number(next.lockStep);
@@ -73,13 +72,12 @@ export function setDerivRisk(next = {}) {
     if (!Number.isFinite(v) || v < 0 || v > 1) return { ok: false, error: 'Buffer must be 0 - 1.00' };
     DERIV_DEFAULTS.LOCK_BUFFER = Number(v.toFixed(4));
   }
-  log(`ADMIN RISK UPDATED: Stop Loss $${prev.stopLoss} -> $${DERIV_DEFAULTS.STOP_LOSS} | Lock Profit $${prev.lockAt} -> $${DERIV_DEFAULTS.LOCK_AT} | Step $${DERIV_DEFAULTS.LOCK_STEP} | Buffer $${DERIV_DEFAULTS.LOCK_BUFFER} | Applies to NEXT trades, open trade keeps old Stop/Lock`);
+  log(`ADMIN RISK UPDATED: Take Profit $${prev.takeProfit} -> $${DERIV_DEFAULTS.TAKE_PROFIT} | Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% | Applies to NEXT trades, open trade keeps old TP`);
   if (deps && deps.saveDerivToDb) deps.saveDerivToDb().catch(() => {});
   return { ok: true, prev, now: getDerivRisk() };
 }
 let resolvedSymbol = DERIV_DEFAULTS.SYMBOL;
 function getSymbol() { return resolvedSymbol; }
-let nextDirection = 'MULTUP';
 export const DERIV_TOKEN = process.env.DERIV_TOKEN || '';
 export const DERIV_MODE = (process.env.DERIV_MODE || 'demo').toLowerCase();
 export const DERIV_APP_ID = process.env.DERIV_APP_ID || '';
@@ -128,27 +126,6 @@ export function calcDerivEMA20(prices, prevEma) {
   const last = prices[prices.length - 1];
   return Number((last * k + ema * (1 - k)).toFixed(4));
 }
-function updateEMA20(price) {
-  if (deriv.ema20 === null || deriv.ema20 === undefined) {
-    if (deriv.priceHistory.length >= DERIV_DEFAULTS.EMA_PERIOD) {
-      deriv.ema20 = calcDerivEMA20(deriv.priceHistory, null);
-    }
-  } else {
-    deriv.ema20 = calcDerivEMA20([price], deriv.ema20);
-  }
-  deriv.ema20Value = deriv.ema20;
-  return deriv.ema20;
-}
-function getVolatilityPct() {
-  const n = DERIV_DEFAULTS.VOLATILITY_TICKS;
-  if (deriv.priceHistory.length < n) return null;
-  const slice = deriv.priceHistory.slice(-n);
-  const hi = Math.max(...slice); const lo = Math.min(...slice);
-  if (!lo) return null;
-  const pct = ((hi - lo) / lo) * 100;
-  deriv.volatilityPct = Number(pct.toFixed(4));
-  return deriv.volatilityPct;
-}
 function getSessionInfo() {
   const now = new Date();
   const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' });
@@ -169,14 +146,17 @@ function resetSessionIfNeeded() {
     else deriv.sessionEndsAt = info.sessionLabel;
   }
 }
+function clearTradeState() {
+  deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; deriv.derivExitSpot = null; deriv.tradeRisk = null;
+}
 export async function resetDerivDaily(newDateStr) {
   if (deriv.currentDate) { try { const y = await deps.getDerivDailyReport(deriv.currentDate); log(`DAILY REPORT DERIV ${y.date} | Trades: ${y.trades} | Wins: ${y.wins} | Losses: ${y.losses} | Total PnL: $${y.totalPnl} | ${y.verdict}`); } catch (e) {} }
   deriv.currentDate = newDateStr; deriv.tradesToday = 0; deriv.winsToday = 0; deriv.lossesToday = 0; deriv.consecutiveLosses = 0; deriv.dailyPnl = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.referencePrice = null; deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.dailyStoppedReason = null;
   deriv.sessionId = ''; deriv.sessionPnl = 0; deriv.sessionTrades = 0; deriv.sessionWins = 0; deriv.sessionLosses = 0; deriv.sessionStoppedReason = null; deriv.sessionEndsAt = null;
-  if (!deriv.inTrade) { deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; deriv.derivExitSpot = null; deriv.tradeRisk = null; }
+  if (!deriv.inTrade) clearTradeState();
   derivClosing = false;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel;
-  log(`New day (${newDateStr}). Deriv reset. Stake: $${DERIV_DEFAULTS.STAKE} Multiplier: x${DERIV_DEFAULTS.MULTIPLIER} MULT ONLY | Session: +$${DERIV_DEFAULTS.SESSION_PROFIT} / -$${DERIV_DEFAULTS.SESSION_LOSS} | Daily: +$${DERIV_DEFAULTS.DAILY_PROFIT} / -$${DERIV_DEFAULTS.DAILY_LOSS} | Stop -$${DERIV_DEFAULTS.STOP_LOSS} | Lock $${DERIV_DEFAULTS.LOCK_AT} / Step $${DERIV_DEFAULTS.LOCK_STEP} / Buffer $${DERIV_DEFAULTS.LOCK_BUFFER}`);
+  log(`New day (${newDateStr}). Deriv ACCU reset. Stake: $${DERIV_DEFAULTS.STAKE} Growth: ${DERIV_DEFAULTS.GROWTH_RATE * 100}% TP: $${DERIV_DEFAULTS.TAKE_PROFIT} | Session: +$${DERIV_DEFAULTS.SESSION_PROFIT} / -$${DERIV_DEFAULTS.SESSION_LOSS} | Daily: +$${DERIV_DEFAULTS.DAILY_PROFIT} / -$${DERIV_DEFAULTS.DAILY_LOSS}`);
   await deps.saveDerivToDb();
 }
 export async function clearDerivDailyLimit(code) {
@@ -186,10 +166,10 @@ export async function clearDerivDailyLimit(code) {
   deriv.sessionTrades = 0; deriv.sessionWins = 0; deriv.sessionLosses = 0; deriv.consecutiveLosses = 0;
   deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
-  if (!deriv.inTrade) { deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.tradePeakPnl = 0; deriv.tradeLowestPnl = 0; deriv.tradeStepHistory = []; deriv.tradeFallFromPeak = 0; deriv.tradeRisk = null; deriv.derivExitSpot = null; }
+  if (!deriv.inTrade) clearTradeState();
   derivClosing = false;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel;
-  log(`ADMIN CLEAR DAILY LIMIT OK: Code 1234 accepted | Prev Daily $${prevDaily} Trades ${prevTrades} Session $${prevSession} -> RESET to $0 | Looks like new day started | Journal KEPT | Ready to trade MULT ONLY x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Bot+Deriv Stop -$${DERIV_DEFAULTS.STOP_LOSS} | STEP LOCK $${DERIV_DEFAULTS.LOCK_AT} / Step $${DERIV_DEFAULTS.LOCK_STEP} / Buffer $${DERIV_DEFAULTS.LOCK_BUFFER}`);
+  log(`ADMIN CLEAR DAILY LIMIT OK: Code 1234 accepted | Prev Daily $${prevDaily} Trades ${prevTrades} Session $${prevSession} -> RESET to $0 | Journal KEPT | Ready ACCU Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% TP $${DERIV_DEFAULTS.TAKE_PROFIT} Stake $${DERIV_DEFAULTS.STAKE}`);
   try { await deps.saveDerivToDb(); } catch {}
   return { ok: true, prevDaily, prevTrades, prevSession, dailyPnl: 0, message: 'Daily limit cleared - new day started' };
 }
@@ -197,26 +177,26 @@ function freshStartOnDeploy() {
   if (bootFreshDone) return Promise.resolve();
   if (bootFreshPromise) return bootFreshPromise;
   bootFreshPromise = (async () => {
-  log(`V16-STEP95 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
+  log(`V17-ACCU5 FRESH START ON DEPLOY: Closing ALL open trades, KEEPING records (no wipe) - starting NOW`);
   try {
     const openIdsRaw = await derivFetchOpenContractIds();
     const openIds = openIdsRaw || [];
-    log(`V16-STEP95 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
+    log(`V17-ACCU5 FRESH START: Found ${openIds.length} open contract(s) in Deriv portfolio: ${openIds.join(', ') || 'none'}`);
     for (const id of openIds) {
       const balBefore = await derivFetchBalance();
       const sold = await derivWsSell(id);
       await new Promise((r) => setTimeout(r, 4000));
       const balAfter = await derivFetchBalance();
       const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-      log(`V16-STEP95 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted in today's PnL)`);
+      log(`V17-ACCU5 FRESH START: Closed orphan contract ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | Bal ${balBefore} -> ${balAfter} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted in today's PnL)`);
     }
-  } catch (e) { log(`V16-STEP95 FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+  } catch (e) { log(`V17-ACCU5 FRESH START: Close-all failed (non-fatal): ${e.message}`); }
   const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
-  deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; deriv.derivExitSpot = null; deriv.tradeRisk = null;
+  clearTradeState();
   derivClosing = false; deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
   deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-  log(`V16-STEP95 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Session ${deriv.sessionEndsAt} | Ready Step95 x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Bot+Deriv Stop -$${DERIV_DEFAULTS.STOP_LOSS} | PROFIT LOCK 100% >$0 immediate | REAL PnL | Symbol ${getSymbol()} Alternate UP/DOWN, NO EMA, NO Vol`);
+  log(`V17-ACCU5 FRESH START DONE: KEPT records - Daily PnL $${prevDaily} Trades ${prevTrades} NOT wiped. Session ${deriv.sessionEndsAt} | Ready ACCU Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% TP $${DERIV_DEFAULTS.TAKE_PROFIT} Stake $${DERIV_DEFAULTS.STAKE} | Symbol ${getSymbol()} Volatility 100 (1s)`);
   try { await deps.saveDerivToDb(); } catch {}
   bootFreshDone = true;
   })();
@@ -228,8 +208,8 @@ export function connectDerivPublic() {
   log(`Connecting public price WS: ${DERIV_PUBLIC_WS_URL} (no auth, no AppID)`);
   try { derivPublicWs = new WebSocket(DERIV_PUBLIC_WS_URL); } catch (e) { log('Public WS create fail: ' + e.message); schedulePublicReconnect(); return; }
   derivPublicWs.on('open', () => {
-    resolvedSymbol = 'stpRNG'; publicSymbolDiscovered = true;
-    log(`Public WS open - subscribing Step Index stpRNG directly, NO discovery, NO fallback`);
+    resolvedSymbol = '1HZ100V'; publicSymbolDiscovered = true;
+    log(`Public WS open - subscribing Volatility 100 (1s) 1HZ100V directly, NO discovery, NO fallback`);
     try { derivPublicWs.send(JSON.stringify({ ticks: getSymbol(), subscribe: 1, req_id: 1 })); } catch (e) { log('Subscribe fail: ' + e.message); }
     if (derivPublicWs._keepalive) clearInterval(derivPublicWs._keepalive);
     derivPublicWs._keepalive = setInterval(() => { try { if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) { derivPublicWs.send(JSON.stringify({ ping: 1, req_id: 999 })); try { derivPublicWs.ping(); } catch {} } } catch {} }, 25000);
@@ -242,9 +222,7 @@ export function connectDerivPublic() {
       const price = Number(msg.tick.quote); if (!Number.isFinite(price) || price <= 0) return;
       deriv.pollCount += 1; deriv.lastPollAt = Date.now(); deriv.lastPollError = null; deriv.connected = true; await onDerivPrice(price);
     }
-    if (msg.error) {
-      log(`Public WS error: ${msg.error.code} - ${msg.error.message}`);
-    }
+    if (msg.error) log(`Public WS error: ${msg.error.code} - ${msg.error.message}`);
   });
   derivPublicWs.on('close', (code, reason) => {
     if (derivPublicWs && derivPublicWs._keepalive) { clearInterval(derivPublicWs._keepalive); derivPublicWs._keepalive = null; }
@@ -366,7 +344,7 @@ async function connectDerivTradeWsViaUrl(wsUrl, appIdLabel, otpToken) {
         const isSold = poc.is_sold === 1 || poc.is_sold === true || poc.status === 'sold';
         if (isSold && deriv.inTrade && pocId === Number(deriv.currentContractId)) {
           deriv.serverClosedInfo = { contractId: pocId, profit: Number.isFinite(Number(poc.profit)) ? Number(poc.profit) : null, sellPrice: Number.isFinite(Number(poc.sell_price)) ? Number(poc.sell_price) : null, exitSpot: Number.isFinite(Number(poc.exit_spot ?? poc.exit_tick)) && Number(poc.exit_spot ?? poc.exit_tick) > 0 ? Number(poc.exit_spot ?? poc.exit_tick) : null, at: Date.now() };
-          log(`SERVER-CLOSED DETECTED: Contract ${pocId} is_sold=1 | Deriv profit $${deriv.serverClosedInfo.profit}`);
+          log(`SERVER-CLOSED DETECTED: Contract ${pocId} is_sold=1 | Deriv profit $${deriv.serverClosedInfo.profit} | TP or KNOCKOUT`);
         }
         const reqIdPoc = msg.req_id;
         if (reqIdPoc && derivTradePending.has(reqIdPoc)) { const p = derivTradePending.get(reqIdPoc); derivTradePending.delete(reqIdPoc); clearTimeout(p.timer); p.resolve(msg); }
@@ -385,23 +363,22 @@ async function connectDerivTradeWs() {
   try { const { wsUrl, otpToken } = await derivGetTradeWsUrlViaOtp(); return await connectDerivTradeWsViaUrl(wsUrl, String(DERIV_APP_ID), otpToken); }
   catch (otpErr) { log(`OTP FLOW FAILED: ${otpErr.message} | Trying legacy v3 ONCE`); return await connectDerivTradeWsViaUrl(getLegacyTradeWsUrl(DERIV_WS_FALLBACK_APP_ID), DERIV_WS_FALLBACK_APP_ID, null); }
 }
-async function derivWsProposalBuyMult(contractType, tickPrice) {
-  if (contractType !== 'MULTUP' && contractType !== 'MULTDOWN') throw new Error(`MULT ONLY: Invalid ${contractType}`);
-  log(`--- WS PROPOSAL->BUY MULT ONLY | Type=${contractType} | ${getSymbol()} @ ${tickPrice} | NO CALL/PUT ---`);
+async function derivWsProposalBuyAccu(tickPrice) {
+  log(`--- WS PROPOSAL->BUY ACCU ONLY | ${getSymbol()} @ ${tickPrice} | Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% TP $${DERIV_DEFAULTS.TAKE_PROFIT} ---`);
   await connectDerivTradeWs();
-  const stakeForMult = Math.max(Number(DERIV_DEFAULTS.STAKE), 1.00);
-  const stopForMult = Number(deriv.tradeRisk?.stopLoss ?? DERIV_DEFAULTS.STOP_LOSS);
-  const proposalPayload = { proposal: 1, amount: stakeForMult, basis: 'stake', contract_type: contractType, currency: deriv.currency || 'USD', underlying_symbol: getSymbol(), multiplier: DERIV_DEFAULTS.MULTIPLIER, limit_order: { stop_loss: stopForMult } };
-  log(`WS Proposal SEND: amount=${stakeForMult} contract_type=${contractType} underlying_symbol=${getSymbol()} multiplier=${DERIV_DEFAULTS.MULTIPLIER} Deriv server SL -$${stopForMult} + Bot SL -$${stopForMult}`);
+  const stakeForAccu = Math.max(Number(DERIV_DEFAULTS.STAKE), 1.00);
+  const tpForAccu = Number(deriv.tradeRisk?.takeProfit ?? DERIV_DEFAULTS.TAKE_PROFIT);
+  const proposalPayload = { proposal: 1, amount: stakeForAccu, basis: 'stake', contract_type: 'ACCU', currency: deriv.currency || 'USD', underlying_symbol: getSymbol(), growth_rate: DERIV_DEFAULTS.GROWTH_RATE, limit_order: { take_profit: tpForAccu } };
+  log(`WS Proposal SEND: amount=${stakeForAccu} contract_type=ACCU underlying_symbol=${getSymbol()} growth_rate=${DERIV_DEFAULTS.GROWTH_RATE} Deriv server TP +$${tpForAccu}`);
   const proposalRes = await derivTradeWsSend(proposalPayload);
   if (proposalRes.error) throw new Error(`Proposal failed: ${proposalRes.error.code} - ${proposalRes.error.message}`);
   const proposalId = proposalRes.proposal?.id; if (!proposalId) throw new Error(`Proposal failed: no proposal id`);
-  const buyRes = await derivTradeWsSend({ buy: proposalId, price: stakeForMult });
+  const buyRes = await derivTradeWsSend({ buy: proposalId, price: stakeForAccu });
   if (buyRes.error) throw new Error(`Buy failed: ${buyRes.error.code} - ${buyRes.error.message}`);
   const contractId = buyRes.buy?.contract_id || buyRes.buy?.contractId; if (!contractId) throw new Error(`Buy failed: no contract_id`);
-  log(`WS Buy OK: Contract ${contractId} | Type ${contractType} x${DERIV_DEFAULTS.MULTIPLIER} Stake $${stakeForMult}`);
+  log(`WS Buy OK: Contract ${contractId} | ACCU Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% TP $${tpForAccu} Stake $${stakeForAccu}`);
   try { derivTradeWs.send(JSON.stringify({ proposal_open_contract: 1, contract_id: Number(contractId), subscribe: 1, req_id: 8888 })); } catch {}
-  return { contractId: Number(contractId), buyData: buyRes.buy, appId: String(DERIV_APP_ID), proposalId, stake: stakeForMult };
+  return { contractId: Number(contractId), buyData: buyRes.buy, appId: String(DERIV_APP_ID), proposalId, stake: stakeForAccu };
 }
 async function derivWsSell(contractId) {
   if (!contractId) return null;
@@ -438,24 +415,15 @@ async function derivFetchClosedInfo(contractId) {
     return { exitSpot: Number.isFinite(exitSpot) && exitSpot > 0 ? exitSpot : null, profit: Number.isFinite(Number(poc.profit)) ? Number(Number(poc.profit).toFixed(4)) : null, sellPrice: Number.isFinite(Number(poc.sell_price)) ? Number(poc.sell_price) : null };
   } catch (e) { return null; }
 }
-function calcLivePnl(currentPrice) {
-  if (!deriv.entryPrice || !deriv.currentType) return 0;
-  const entry = Number(deriv.entryPrice); const stake = Number(deriv.currentStake || DERIV_DEFAULTS.STAKE); const mult = Number(DERIV_DEFAULTS.MULTIPLIER);
-  let pnl = 0;
-  if (deriv.currentType === 'MULTUP') pnl = stake * mult * ((currentPrice - entry) / entry);
-  else if (deriv.currentType === 'MULTDOWN') pnl = stake * mult * ((entry - currentPrice) / entry);
-  if (pnl < -stake) pnl = -stake;
-  return Number(pnl.toFixed(4));
-}
 function getLivePnl(currentPrice) {
   if (deriv.derivRealPnl !== null && deriv.derivRealPnlAt && (Date.now() - deriv.derivRealPnlAt) < 3000 && Number.isFinite(Number(deriv.derivRealPnl))) return Number(Number(deriv.derivRealPnl).toFixed(4));
-  return calcLivePnl(currentPrice);
+  return Number(deriv.livePnl || 0);
 }
 function derivClearAfterTrade() {
   deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
   const waitUntil = Date.now() + DERIV_DEFAULTS.POST_TRADE_WAIT_MS;
   if (!deriv.cooldownUntil || waitUntil > deriv.cooldownUntil) { deriv.cooldownUntil = waitUntil; deriv.cooldownReason = 'WAIT20'; }
-  log(`Cleared tick history after trade - waiting 20s before scanning again`);
+  log(`Cleared tick history after trade - waiting 20s before next ACCU`);
 }
 async function derivSettleTrade({ pnl, exitReason, exitPrice, dbTradeId, balanceBefore, balanceAfter }) {
   const win = pnl > 0; const outcome = win ? 'WIN' : 'LOSS';
@@ -466,15 +434,15 @@ async function derivSettleTrade({ pnl, exitReason, exitPrice, dbTradeId, balance
   const movement = { peakPnl: Math.max(0, deriv.tradePeakPnl ?? deriv.peakPnl ?? 0), fallFromPeak: deriv.tradeFallFromPeak, lowestPnl: Math.min(0, deriv.tradeLowestPnl ?? 0), steps: [...(deriv.tradeStepHistory || [])], ticks: deriv.tradeTickCount || 0, timeSec: durSec, high: deriv.tradePeakPrice, low: deriv.tradeLowPrice };
   deriv.lastResult = { type: contractType, pnl, outcome, entry: entryPrice, exit: exitPrice, contractId: String(contractId), balanceBefore, balanceAfter, exitReason, movement, entryKind: deriv.lastEntryKind, at: new Date().toISOString() };
   await deps.updateDerivTradeResult(dbTradeId, pnl, outcome, exitPrice, exitReason, movement);
-  log(`${outcome} ${contractType} MULT ONLY x${DERIV_DEFAULTS.MULTIPLIER} ${exitReason} | PnL $${pnl} | Entry ${entryPrice} -> Exit ${exitPrice} | Bal ${balanceBefore} -> ${balanceAfter} | Today: ${deriv.tradesToday} W:${deriv.winsToday} L:${deriv.lossesToday} Daily:$${deriv.dailyPnl} | Session ${deriv.sessionEndsAt}: PnL $${deriv.sessionPnl}`);
-  log(`TRADE MOVEMENT: Entry ${entryPrice} | High ${deriv.tradePeakPrice} | Low ${deriv.tradeLowPrice} | Exit ${exitPrice} | Ticks ${deriv.tradeTickCount || 0} | Time ${durSec}s | Lowest $${deriv.tradeLowestPnl || 0} | Peak $${deriv.tradePeakPnl || 0} | Fell $${deriv.tradeFallFromPeak || 0} | Steps: ${(deriv.tradeStepHistory || []).map(s => '$' + s.toFixed(2)).join(' -> ') || 'none'} | Sold by: ${exitReason} | EntryKind: ${deriv.lastEntryKind || '-'}`);
+  log(`${outcome} ${contractType} ACCU Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% ${exitReason} | PnL $${pnl} | Entry ${entryPrice} -> Exit ${exitPrice} | Bal ${balanceBefore} -> ${balanceAfter} | Today: ${deriv.tradesToday} W:${deriv.winsToday} L:${deriv.lossesToday} Daily:$${deriv.dailyPnl} | Session ${deriv.sessionEndsAt}: PnL $${deriv.sessionPnl}`);
+  log(`TRADE MOVEMENT: Entry ${entryPrice} | High ${deriv.tradePeakPrice} | Low ${deriv.tradeLowPrice} | Exit ${exitPrice} | Ticks ${deriv.tradeTickCount || 0} | Time ${durSec}s | Lowest $${deriv.tradeLowestPnl || 0} | Peak $${deriv.tradePeakPnl || 0} | Fell $${deriv.tradeFallFromPeak || 0} | Sold by: ${exitReason} | EntryKind: ${deriv.lastEntryKind || '-'}`);
   derivClearAfterTrade();
-  if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) { deriv.cooldownUntil = Date.now() + DERIV_DEFAULTS.COOLDOWN_MINUTES * 60 * 1000; deriv.cooldownReason = 'LOSS3'; log(`3 losses in a row - Deriv PAUSED 5m`); }
+  if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) { deriv.cooldownUntil = Date.now() + DERIV_DEFAULTS.COOLDOWN_MINUTES * 60 * 1000; deriv.cooldownReason = 'LOSS3'; log(`3 losses in a row - Deriv PAUSED 15m`); }
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) { deriv.sessionStoppedReason = 'PROFIT'; log(`Session profit +$${DERIV_DEFAULTS.SESSION_PROFIT} hit - PAUSED until next 2h session`); }
   if (deriv.sessionPnl <= -Math.abs(DERIV_DEFAULTS.SESSION_LOSS)) { deriv.sessionStoppedReason = 'LOSS'; log(`Session loss -$${DERIV_DEFAULTS.SESSION_LOSS} hit - PAUSED until next 2h session`); }
   if (deriv.dailyPnl >= DERIV_DEFAULTS.DAILY_PROFIT) { deriv.dailyStoppedReason = 'PROFIT'; log(`Daily profit +$${DERIV_DEFAULTS.DAILY_PROFIT} hit - STOPPED for today - PROFIT LOCKED`); }
   if (deriv.dailyPnl <= -Math.abs(DERIV_DEFAULTS.DAILY_LOSS)) { deriv.dailyStoppedReason = 'LOSS'; log(`Daily loss -$${DERIV_DEFAULTS.DAILY_LOSS} hit - STOPPED for today`); }
-  deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = null; deriv.tradeReason = null; deriv._dbTradeId = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; deriv.derivExitSpot = null; deriv.tradeRisk = null;
+  clearTradeState();
   derivClosing = false;
   await deps.saveDerivToDb();
 }
@@ -534,14 +502,13 @@ async function derivCloseTrade(exitReason, exitPrice, dbTradeId) {
   if (pnl === null || !Number.isFinite(pnl)) pnl = getLivePnl(exitPrice);
   await derivSettleTrade({ pnl, exitReason, exitPrice: closed?.exitSpot || deriv.derivExitSpot || exitPrice, dbTradeId, balanceBefore, balanceAfter });
 }
-async function checkMultipliersExit(currentPrice) {
+async function checkAccuExit(currentPrice) {
   if (!deriv.inTrade || !deriv.entryPrice) return;
   if (derivClosing) return;
   if (deriv.serverClosedInfo && Number(deriv.serverClosedInfo.contractId) === Number(deriv.currentContractId)) {
-    await derivCloseTrade('SERVER_CLOSED', currentPrice, deriv._dbTradeId);
+    await derivCloseTrade('SERVER_CLOSED_TP_OR_KNOCKOUT', currentPrice, deriv._dbTradeId);
     return;
   }
-  const risk = deriv.tradeRisk || { stopLoss: DERIV_DEFAULTS.STOP_LOSS, lockAt: DERIV_DEFAULTS.LOCK_AT, lockStep: DERIV_DEFAULTS.LOCK_STEP, lockBuffer: DERIV_DEFAULTS.LOCK_BUFFER };
   const livePnl = getLivePnl(currentPrice); deriv.livePnl = livePnl; if (livePnl > deriv.peakPnl) deriv.peakPnl = livePnl;
   deriv.tradeTickCount = (deriv.tradeTickCount || 0) + 1;
   if (deriv.tradePeakPrice === null || currentPrice > deriv.tradePeakPrice) deriv.tradePeakPrice = currentPrice;
@@ -549,36 +516,23 @@ async function checkMultipliersExit(currentPrice) {
   if (livePnl > (deriv.tradePeakPnl || 0)) deriv.tradePeakPnl = livePnl;
   if (livePnl < (deriv.tradeLowestPnl ?? 0)) deriv.tradeLowestPnl = livePnl;
   deriv.tradeFallFromPeak = Number(((deriv.tradePeakPnl || 0) - livePnl).toFixed(4));
-  const usingRealPnl = deriv.derivRealPnl !== null && deriv.derivRealPnlAt && (Date.now() - deriv.derivRealPnlAt) < 3000;
-  if ((usingRealPnl && livePnl > 0) || (!usingRealPnl && livePnl > 0.0204)) { log(`TAKE PROFIT IMMEDIATE 100% LOCK: Live $${livePnl} > $0 | Closing ${deriv.currentType} now same tick, no waiting for fall`); await derivCloseTrade(`TAKE_PROFIT_${livePnl.toFixed(4)}`, currentPrice, deriv._dbTradeId); return; }
-  if (livePnl <= -Math.abs(risk.stopLoss)) { log(`STOP LOSS hit: Live $${livePnl} <= -$${risk.stopLoss} | Entry ${deriv.entryPrice} -> Now ${currentPrice} | Closing ${deriv.currentType}`); await derivCloseTrade(`STOP_LOSS_-${Number(risk.stopLoss).toFixed(2)}`, currentPrice, deriv._dbTradeId); return; }
-  if (deriv.peakPnl >= risk.lockAt) {
-    const step = risk.lockStep; const buffer = risk.lockBuffer;
-    const newLock = Number((Math.floor((deriv.peakPnl + 1e-9) / step) * step - buffer).toFixed(4));
-    if (deriv.stepLockLevel === null || newLock > deriv.stepLockLevel) {
-      deriv.stepLockLevel = newLock;
-      if (!deriv.lockArmed) deriv.lockArmed = true;
-      if (!deriv.tradeStepHistory.includes(newLock)) deriv.tradeStepHistory.push(newLock);
-      log(`STEP LOCK UPDATED: Peak $${deriv.peakPnl} -> Lock $${deriv.stepLockLevel} (step $${step} / buffer $${buffer})`);
-    }
-    if (livePnl <= deriv.stepLockLevel) { log(`STEP LOCK hit: Peak $${deriv.peakPnl} -> Live $${livePnl} <= Lock $${deriv.stepLockLevel} -> Closing ${deriv.currentType}`); await derivCloseTrade(`STEP_LOCK_${deriv.stepLockLevel.toFixed(2)}`, currentPrice, deriv._dbTradeId); return; }
-  }
+  const tp = Number(deriv.tradeRisk?.takeProfit ?? DERIV_DEFAULTS.TAKE_PROFIT);
+  if (livePnl >= tp) { log(`TAKE PROFIT BACKUP: Live $${livePnl} >= $${tp} | Closing ACCU now`); await derivCloseTrade(`TAKE_PROFIT_${livePnl.toFixed(4)}`, currentPrice, deriv._dbTradeId); return; }
+  if (deriv.tradeStartedAt && Date.now() - deriv.tradeStartedAt > 10000) { log(`ACCU TIMEOUT 10s: TP/Knockout not detected, closing ACCU now Live $${livePnl}`); await derivCloseTrade(`ACCU_TIMEOUT_10S_${livePnl.toFixed(4)}`, currentPrice, deriv._dbTradeId); return; }
   deriv.lastTradePrice = currentPrice;
 }
-export async function derivPlaceTrade(contractType, tickPrice, entryKind = 'UNKNOWN') {
+export async function derivPlaceTrade(contractType, tickPrice, entryKind = 'ACCU5_TP010') {
   if (deriv.inTrade) return false;
   if (derivClosing) return false;
   if (deriv.cooldownUntil && Date.now() < deriv.cooldownUntil) return false;
-  if (contractType !== 'MULTUP' && contractType !== 'MULTDOWN') return false;
-  deriv.inTrade = true; deriv.currentType = contractType; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = Date.now(); deriv.tradeReason = contractType; deriv.tradeMode = 'MULT_WS'; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = tickPrice; deriv.tradeLowPrice = tickPrice; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; deriv.derivExitSpot = null; deriv.lastEntryKind = entryKind;
-  deriv.tradeRisk = { stopLoss: DERIV_DEFAULTS.STOP_LOSS, lockAt: DERIV_DEFAULTS.LOCK_AT, lockStep: DERIV_DEFAULTS.LOCK_STEP, lockBuffer: DERIV_DEFAULTS.LOCK_BUFFER };
+  deriv.inTrade = true; deriv.currentType = 'ACCU'; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeStartedAt = Date.now(); deriv.tradeReason = 'ACCU'; deriv.tradeMode = 'ACCU_WS'; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.tradePeakPrice = tickPrice; deriv.tradeLowPrice = tickPrice; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; deriv.derivExitSpot = null; deriv.lastEntryKind = entryKind;
+  deriv.tradeRisk = { takeProfit: DERIV_DEFAULTS.TAKE_PROFIT, growthRate: DERIV_DEFAULTS.GROWTH_RATE, stopLoss: DERIV_DEFAULTS.STOP_LOSS, lockAt: DERIV_DEFAULTS.LOCK_AT, lockStep: DERIV_DEFAULTS.LOCK_STEP, lockBuffer: DERIV_DEFAULTS.LOCK_BUFFER };
   deriv.currentStake = Math.max(Number(DERIV_DEFAULTS.STAKE), 1.00);
   await deps.saveDerivToDb();
   try {
     const balanceBefore = await derivFetchBalance();
-    log(`${contractType === 'MULTUP' ? `BUY UP (MULTUP x${DERIV_DEFAULTS.MULTIPLIER})` : `BUY DOWN (MULTDOWN x${DERIV_DEFAULTS.MULTIPLIER})`} | EntryKind ${entryKind} | Stake $${deriv.currentStake} | x${DERIV_DEFAULTS.MULTIPLIER} | ${getSymbol()} @ ${tickPrice} | Bot+Deriv Stop -$${deriv.tradeRisk.stopLoss} | PROFIT LOCK 100% >$0 immediate | Bal before: ${balanceBefore ?? 'unknown'}`);
-    const bought = await derivWsProposalBuyMult(contractType, tickPrice);
-    nextDirection = contractType === 'MULTUP' ? 'MULTDOWN' : 'MULTUP';
+    log(`BUY ACCU Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% TP $${DERIV_DEFAULTS.TAKE_PROFIT} | EntryKind ${entryKind} | Stake $${deriv.currentStake} | ${getSymbol()} @ ${tickPrice} | Knockout -$${deriv.currentStake} | Bal before: ${balanceBefore ?? 'unknown'}`);
+    const bought = await derivWsProposalBuyAccu(tickPrice);
     deriv.currentContractId = bought.contractId;
     let realEntry = tickPrice;
     try {
@@ -592,16 +546,17 @@ export async function derivPlaceTrade(contractType, tickPrice, entryKind = 'UNKN
         if (Number.isFinite(p0)) { deriv.derivRealPnl = Number(p0.toFixed(4)); deriv.derivRealPnlAt = Date.now(); deriv.livePnl = deriv.derivRealPnl; }
       }
     } catch (e) {}
-    deriv.entryPrice = realEntry; deriv.derivEntrySpot = realEntry; deriv.lastTradePrice = realEntry; deriv.currentContractId = bought.contractId; deriv.tradeMode = 'MULT_WS'; deriv.currentStake = bought.stake || deriv.currentStake; deriv.tradePeakPrice = realEntry; deriv.tradeLowPrice = realEntry;
+    deriv.entryPrice = realEntry; deriv.derivEntrySpot = realEntry; deriv.lastTradePrice = realEntry; deriv.currentContractId = bought.contractId; deriv.tradeMode = 'ACCU_WS'; deriv.currentStake = bought.stake || deriv.currentStake; deriv.tradePeakPrice = realEntry; deriv.tradeLowPrice = realEntry;
     deriv.tradesToday += 1; const tradeNumber = deriv.tradesToday;
-    const dbTradeId = await deps.insertDerivTrade({ tradeNumber, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr, symbol: getSymbol(), type: contractType, stake: deriv.currentStake, entryPrice: realEntry, exitPrice: realEntry, pnl: 0, outcome: 'PLACED', contractId: String(deriv.currentContractId), closedAt: new Date().toISOString() });
+    const dbTradeId = await deps.insertDerivTrade({ tradeNumber, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr, symbol: getSymbol(), type: 'ACCU', stake: deriv.currentStake, entryPrice: realEntry, exitPrice: realEntry, pnl: 0, outcome: 'PLACED', contractId: String(deriv.currentContractId), closedAt: new Date().toISOString() });
     deriv._dbTradeId = dbTradeId;
-    log(`Bought ${contractType} Contract ${deriv.currentContractId} | Tick ${tickPrice} | REAL Entry ${realEntry} | EntryKind ${entryKind} | Monitoring: Bot+Deriv Stop -$${deriv.tradeRisk.stopLoss}, PROFIT LOCK 100% >$0 immediate`);
+    log(`Bought ACCU Contract ${deriv.currentContractId} | Tick ${tickPrice} | REAL Entry ${realEntry} | EntryKind ${entryKind} | Monitoring: Server TP +$${DERIV_DEFAULTS.TAKE_PROFIT}, Knockout -$${deriv.currentStake}`);
     await deps.saveDerivToDb();
     return true;
   } catch (e) {
-    log(`Trade fail MULT ONLY x${DERIV_DEFAULTS.MULTIPLIER} - NO FALLBACK: ${e.message}`);
-    deriv.inTrade = false; deriv.currentContractId = null; deriv.currentType = null; deriv.entryPrice = null; deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = null; deriv.tradeMode = null; deriv.lockArmed = false; deriv.stepLockLevel = null; deriv.serverClosedInfo = null; deriv.closeRetryCount = 0; deriv.cooldownUntil = Date.now() + 30 * 1000; deriv.cooldownReason = 'WAIT20'; deriv.tradePeakPrice = null; deriv.tradeLowPrice = null; deriv.tradeTickCount = 0; deriv.tradePeakPnl = 0; deriv.tradeFallFromPeak = 0; deriv.tradeStepHistory = []; deriv.tradeLowestPnl = 0; deriv.derivRealPnl = null; deriv.derivRealPnlAt = null; deriv.derivEntrySpot = null; deriv.derivExitSpot = null; deriv.tradeRisk = null;
+    log(`Trade fail ACCU ONLY Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% TP $${DERIV_DEFAULTS.TAKE_PROFIT} - NO FALLBACK: ${e.message}`);
+    clearTradeState();
+    deriv.cooldownUntil = Date.now() + 30 * 1000; deriv.cooldownReason = 'WAIT20';
     await deps.saveDerivToDb();
     return false;
   }
@@ -612,7 +567,7 @@ export async function onDerivPrice(price) {
   const { dateStr } = deps.getLagosTimeInfo(); if (deriv.currentDate !== dateStr) await resetDerivDaily(dateStr);
   if (!bootFreshDone) { await freshStartOnDeploy(); }
   resetSessionIfNeeded();
-  if (deriv.inTrade) { await checkMultipliersExit(price); return; }
+  if (deriv.inTrade) { await checkAccuExit(price); return; }
   if (!deriv.enabled || !deriv.isRunning || !deps.isSolRunning()) return;
   if (deriv.cooldownUntil && Date.now() >= deriv.cooldownUntil) { if (deriv.cooldownReason === 'LOSS3') deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; await deps.saveDerivToDb(); }
   if (deriv.cooldownUntil && Date.now() < deriv.cooldownUntil) return;
@@ -623,9 +578,6 @@ export async function onDerivPrice(price) {
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) return;
   if (deriv.sessionPnl <= -Math.abs(DERIV_DEFAULTS.SESSION_LOSS)) return;
   if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) return;
-  // V16-STEP95 ENTRY: NO EMA, NO volatility, NO breakout. Alternate direction only.
-  const contractType = nextDirection;
-  const kind = contractType === 'MULTUP' ? 'STEP95_ALT_UP' : 'STEP95_ALT_DOWN';
-  deriv.lastSignal = `${kind} | Step ${price.toFixed(1)} | ${contractType} x${DERIV_DEFAULTS.MULTIPLIER} Stake $${DERIV_DEFAULTS.STAKE} | Stop -$${DERIV_DEFAULTS.STOP_LOSS} | Profit >$0 close immediate | Next will be ${contractType === 'MULTUP' ? 'MULTDOWN' : 'MULTUP'}`;
-  await derivPlaceTrade(contractType, price, kind);
+  deriv.lastSignal = `ACCU5_TP010 | V100(1s) ${price.toFixed(2)} | ACCU Growth ${DERIV_DEFAULTS.GROWTH_RATE * 100}% Stake $${DERIV_DEFAULTS.STAKE} | TP +$${DERIV_DEFAULTS.TAKE_PROFIT} Knockout -$${DERIV_DEFAULTS.STAKE}`;
+  await derivPlaceTrade('ACCU', price, 'ACCU5_TP010');
 }
