@@ -3,7 +3,7 @@ import WebSocket from 'ws';
 
 const SYMBOL = '1HZ10V';
 const TARGET = Number(process.env.BACKTEST_TICKS || 100000);
-const BATCH = 5000;
+const BATCH = 2000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const WS_URLS = [
   'wss://api.derivws.com/trading/v1/options/ws/public',
@@ -31,8 +31,8 @@ async function connectAny() {
 }
 
 async function runBacktest() {
-  console.log(`BACKTEST START: downloading ${TARGET} ticks ${SYMBOL}`);
-  const ws = await connectAny();
+  console.log(`BACKTEST START: downloading ${TARGET} ticks ${SYMBOL} slow mode rate-limit safe`);
+  let ws = await connectAny();
 
   let reqId = 0;
   const send = (obj) => new Promise((resolve, reject) => {
@@ -53,23 +53,43 @@ async function runBacktest() {
 
   let all = [];
   let end = 'latest';
-  while (all.length < TARGET) {
-    const res = await send({ ticks_history: SYMBOL, adjust_start_time: 1, count: BATCH, end, start: 1, style: 'ticks' });
-    const times = res.history?.times || [];
-    const prices = res.history?.prices || [];
-    if (!times.length) {
-      console.log(`BACKTEST NO HISTORY in response: ${JSON.stringify(res).slice(0, 500)}`);
-      break;
-    }
-    const batch = times.map((t, i) => ({ time: Number(t), price: Number(prices[i]) }));
-    all = batch.concat(all);
-    end = batch[0].time - 1;
-    console.log(`BACKTEST DOWNLOAD total ${all.length} oldest ${new Date(batch[0].time * 1000).toISOString()}`);
-    await sleep(500);
-  }
-  ws.close();
+  let rateLimitRetries = 0;
 
-  if (!all.length) throw new Error('downloaded 0 ticks, see NO HISTORY log above');
+  while (all.length < TARGET) {
+    try {
+      const res = await send({ ticks_history: SYMBOL, adjust_start_time: 1, count: BATCH, end, start: 1, style: 'ticks' });
+      const times = res.history?.times || [];
+      const prices = res.history?.prices || [];
+      if (!times.length) {
+        console.log(`BACKTEST NO HISTORY in response: ${JSON.stringify(res).slice(0, 500)}`);
+        break;
+      }
+      const batch = times.map((t, i) => ({ time: Number(t), price: Number(prices[i]) }));
+      all = batch.concat(all);
+      end = batch[0].time - 1;
+      rateLimitRetries = 0;
+      console.log(`BACKTEST DOWNLOAD total ${all.length}/${TARGET} oldest ${new Date(batch[0].time * 1000).toISOString()}`);
+      await sleep(7000);
+    } catch (e) {
+      console.log(`BACKTEST DOWNLOAD ERROR at ${all.length} ticks: ${e.message}`);
+      if (/RateLimit/i.test(e.message) && rateLimitRetries < 20) {
+        rateLimitRetries++;
+        console.log(`BACKTEST RATE LIMIT retry ${rateLimitRetries}/20 waiting 65s...`);
+        await sleep(65000);
+        try { ws.close(); } catch {}
+        ws = await connectAny();
+        continue;
+      }
+      if (all.length >= 10000) {
+        console.log(`BACKTEST PARTIAL: simulating with ${all.length} ticks already downloaded`);
+        break;
+      }
+      throw e;
+    }
+  }
+  try { ws.close(); } catch {}
+
+  if (!all.length) throw new Error('downloaded 0 ticks');
 
   const map = new Map();
   for (const t of all) map.set(t.time, t.price);
