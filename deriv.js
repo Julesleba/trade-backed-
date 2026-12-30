@@ -1,17 +1,14 @@
 // ==========================================
-// deriv.js - V18-HL-OVERLAP-FIX - Higher/Lower Overlapping Channel - stpRNG
-// FIX: Sequential proposal scan (was 80 concurrent -> RateLimit + WS close 1008)
-// FIX: Removed 3t duration (TradingDurationNotAllowed)
-// FIX: Cached best setup, next trades only 2 proposals
-// FIX: OTP body no longer logged
-// 1. SYMBOL: Step Index (stpRNG), 0.1 steps
-// 2. ENTRY: HIGHER barrier below + LOWER barrier above, same expiry, $0.35/leg $0.70 total
-// 3. SMART BOOK: Scan dur [5,10,15]t offsets [0.3,0.5,0.2,0.4,0.6] one pair at a time
-//    Book immediately if inside >= +$0.05 and breakeven <= 82%
-//    Else book best breakeven after scan, WARNING if inside <= 0
-// 4. EXIT: Wait both expire, settle as ONE pair. No early sell.
+// deriv.js - V19-HL-MINUTES - Higher/Lower Overlapping Channel - stpRNG
+// FIX: HL on Step Index rejects tick durations. Use minutes [1,2,3,5]m
+// FIX: Wider offsets [0.8,1.0,0.6,1.2,1.5,2.0] for minute movement
+// FIX: Overdue/force settle scaled to duration minutes
+// FIX: Sequential scan, cached setup, OTP not logged, 5m cooldown if all fail
+// ENTRY: HIGHER barrier below + LOWER barrier above, $0.35/leg $0.70 total
+// Book immediately if inside >= +$0.05 and breakeven <= 82%, else best breakeven
+// EXIT: Wait both expire, settle as ONE pair
 // Config: Daily +$3/-$2, Session +$0.30/-$0.50, 3 losses = 15m, 20s wait
-// UNTOUCHED: OTP WS, REAL PnL POC, Fresh Start KEEPS records, CLEAR 1234, Balance fix
+// UNTOUCHED: OTP WS, REAL PnL POC, Fresh Start KEEPS records, CLEAR 1234
 // ==========================================
 import WebSocket from 'ws';
 
@@ -31,10 +28,10 @@ export const DERIV_DEFAULTS = {
   VOLATILITY_MIN_PCT: Number(process.env.DERIV_VOL_MIN_PCT || 0.06),
   BREAKOUT_LOOKBACK: 10,
   POST_TRADE_WAIT_MS: 20000,
-  DURATION: 5,
-  DURATION_UNIT: 't',
-  HL_DURATIONS: [5, 10, 15],
-  HL_OFFSETS: [0.3, 0.5, 0.2, 0.4, 0.6],
+  DURATION: 1,
+  DURATION_UNIT: 'm',
+  HL_DURATIONS: [1, 2, 3, 5],
+  HL_OFFSETS: [0.8, 1.0, 0.6, 1.2, 1.5, 2.0],
   HL_BOOK_INSIDE: 0.05,
   HL_BOOK_BREAKEVEN: 0.82,
   MAX_CONSEC_LOSSES: 3,
@@ -179,7 +176,7 @@ export async function clearDerivDailyLimit(code) {
   deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
   if (!deriv.inTrade) resetTradeState();
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel;
-  log(`ADMIN CLEAR DAILY LIMIT OK: Prev Daily $${prevDaily} Trades ${prevTrades} Session $${prevSession} -> RESET | Journal KEPT | HL OVERLAP $0.35/leg`);
+  log(`ADMIN CLEAR DAILY LIMIT OK: Prev Daily $${prevDaily} Trades ${prevTrades} Session $${prevSession} -> RESET | Journal KEPT | HL $0.35/leg`);
   try { await deps.saveDerivToDb(); } catch {}
   return { ok: true, prevDaily, prevTrades, prevSession, dailyPnl: 0, message: 'Daily limit cleared - new day started' };
 }
@@ -187,25 +184,25 @@ function freshStartOnDeploy() {
   if (bootFreshDone) return Promise.resolve();
   if (bootFreshPromise) return bootFreshPromise;
   bootFreshPromise = (async () => {
-    log(`V18-HL FRESH START: Closing ALL open trades, KEEPING records`);
+    log(`V19-HL FRESH START: Closing ALL open trades, KEEPING records`);
     try {
       const openIds = (await derivFetchOpenContractIds()) || [];
-      log(`V18-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
+      log(`V19-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
       for (const id of openIds) {
         const balBefore = await derivFetchBalance();
         const sold = await derivWsSell(id);
         await sleep(4000);
         const balAfter = await derivFetchBalance();
         const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-        log(`V18-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
+        log(`V19-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
       }
-    } catch (e) { log(`V18-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+    } catch (e) { log(`V19-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
     const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
     resetTradeState();
     deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
     deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
     const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-    log(`V18-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | Session ${deriv.sessionEndsAt} | HL $0.35/leg | ${getSymbol()}`);
+    log(`V19-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | Session ${deriv.sessionEndsAt} | HL $0.35/leg minutes | ${getSymbol()}`);
     try { await deps.saveDerivToDb(); } catch {}
     bootFreshDone = true;
   })();
@@ -278,7 +275,7 @@ async function derivGetTradeWsUrlViaOtp() {
   if (!res.ok) { const code = data?.errors?.[0]?.code || data?.error?.code || ''; const msg = data?.errors?.[0]?.message || data?.error?.message || data?.message || text.slice(0, 300); throw new Error(`OTP HTTP ${res.status} ${code}: ${msg}`); }
   const wsUrl = data?.url || data?.data?.url || data?.data?.websocket_url || data?.websocket_url || data?.data?.ws_url || data?.ws_url || data?.otp_url || null;
   if (!wsUrl) throw new Error(`OTP returned no WS URL`);
-  return { wsUrl, otpToken: null, raw: null };
+  return { wsUrl };
 }
 let derivTradeWs = null; let derivTradeWsAuthorized = false; let derivTradeWsAppId = null; let derivTradeReqId = 1000; const derivTradePending = new Map();
 function derivTradeWsSend(obj) {
@@ -378,7 +375,7 @@ async function connectDerivTradeWs() {
   try { const { wsUrl } = await derivGetTradeWsUrlViaOtp(); return await connectDerivTradeWsViaUrl(wsUrl, String(DERIV_APP_ID)); }
   catch (otpErr) { log(`OTP FLOW FAILED: ${otpErr.message} | Trying legacy v3 ONCE`); return await connectDerivTradeWsViaUrl(getLegacyTradeWsUrl(DERIV_WS_FALLBACK_APP_ID), DERIV_WS_FALLBACK_APP_ID); }
 }
-// ---- HL SEQUENTIAL SCANNER ----
+// ---- HL SEQUENTIAL SCANNER, MINUTES ----
 async function hlProposal(contractType, offset, duration) {
   const barrier = contractType === 'HIGHER' ? `-${offset.toFixed(1)}` : `+${offset.toFixed(1)}`;
   const res = await derivTradeWsSend({
@@ -387,9 +384,9 @@ async function hlProposal(contractType, offset, duration) {
     underlying_symbol: getSymbol(), duration, duration_unit: DERIV_DEFAULTS.DURATION_UNIT,
     barrier,
   });
-  if (res.error) throw new Error(`${contractType} off=${barrier} dur=${duration}t: ${res.error.code} - ${res.error.message}`);
+  if (res.error) throw new Error(`${contractType} off=${barrier} dur=${duration}m: ${res.error.code} - ${res.error.message}`);
   const p = res.proposal || {};
-  if (!p.id) throw new Error(`${contractType} off=${barrier} dur=${duration}t: no proposal id`);
+  if (!p.id) throw new Error(`${contractType} off=${barrier} dur=${duration}m: no proposal id`);
   return { id: p.id, type: contractType, barrier, offset, duration, payout: Number(p.payout), askPrice: Number(p.ask_price ?? DERIV_DEFAULTS.STAKE), spot: Number(p.spot) };
 }
 async function hlScanPair(offset, duration) {
@@ -408,7 +405,7 @@ async function hlScanBest(tickPrice) {
   if (hlCachedSetup) {
     try {
       const cached = await hlScanPair(hlCachedSetup.offset, hlCachedSetup.duration);
-      log(`HL CACHED @ ${tickPrice}: dur=${cached.duration}t off=±${cached.offset} payH=$${cached.higher.payout} payL=$${cached.lower.payout} in=+$${cached.insideProfit} out=-$${cached.outsideLoss} BE=${(cached.breakeven * 100).toFixed(1)}%`);
+      log(`HL CACHED @ ${tickPrice}: dur=${cached.duration}m off=±${cached.offset} payH=$${cached.higher.payout} payL=$${cached.lower.payout} in=+$${cached.insideProfit} out=-$${cached.outsideLoss} BE=${(cached.breakeven * 100).toFixed(1)}%`);
       if (cached.insideProfit > 0) return cached;
       log(`HL CACHED inside no good, rescanning`);
       hlCachedSetup = null;
@@ -425,14 +422,14 @@ async function hlScanBest(tickPrice) {
       try {
         const r = await hlScanPair(offset, duration);
         results.push(r);
-        log(`HL SCAN: dur=${duration}t off=±${offset} payH=$${r.higher.payout} payL=$${r.lower.payout} in=+$${r.insideProfit} out=-$${r.outsideLoss} BE=${(r.breakeven * 100).toFixed(1)}%`);
+        log(`HL SCAN: dur=${duration}m off=±${offset} payH=$${r.higher.payout} payL=$${r.lower.payout} in=+$${r.insideProfit} out=-$${r.outsideLoss} BE=${(r.breakeven * 100).toFixed(1)}%`);
         if (r.insideProfit >= DERIV_DEFAULTS.HL_BOOK_INSIDE && r.breakeven <= DERIV_DEFAULTS.HL_BOOK_BREAKEVEN) {
           hlCachedSetup = { duration, offset };
-          log(`HL BOOK NOW: dur=${duration}t off=±${offset} BE=${(r.breakeven * 100).toFixed(1)}% cached`);
+          log(`HL BOOK NOW: dur=${duration}m off=±${offset} BE=${(r.breakeven * 100).toFixed(1)}% cached`);
           return r;
         }
       } catch (e) {
-        log(`HL SCAN SKIP: dur=${duration}t off=±${offset}: ${e.message}`);
+        log(`HL SCAN SKIP: dur=${duration}m off=±${offset}: ${e.message}`);
         if (/RateLimit|Trade WS closed/i.test(e.message)) {
           await sleep(3000);
           await connectDerivTradeWs();
@@ -445,7 +442,7 @@ async function hlScanBest(tickPrice) {
   results.sort((a, b) => (a.breakeven - b.breakeven) || (b.insideProfit - a.insideProfit));
   const fresh = await hlScanPair(results[0].offset, results[0].duration);
   hlCachedSetup = { duration: fresh.duration, offset: fresh.offset };
-  log(`HL BEST @ ${tickPrice}: dur=${fresh.duration}t off=±${fresh.offset} in=+$${fresh.insideProfit} out=-$${fresh.outsideLoss} BE=${(fresh.breakeven * 100).toFixed(1)}%${fresh.insideProfit <= 0 ? ' WARNING inside <= 0' : ''}`);
+  log(`HL BEST @ ${tickPrice}: dur=${fresh.duration}m off=±${fresh.offset} in=+$${fresh.insideProfit} out=-$${fresh.outsideLoss} BE=${(fresh.breakeven * 100).toFixed(1)}%${fresh.insideProfit <= 0 ? ' WARNING inside <= 0' : ''}`);
   return fresh;
 }
 async function hlBuyLeg(leg) {
@@ -453,7 +450,7 @@ async function hlBuyLeg(leg) {
   if (buyRes.error) throw new Error(`Buy ${leg.type} failed: ${buyRes.error.code} - ${buyRes.error.message}`);
   const contractId = buyRes.buy?.contract_id || buyRes.buy?.contractId;
   if (!contractId) throw new Error(`Buy ${leg.type} failed: no contract_id`);
-  log(`HL Buy OK: ${leg.type} ${contractId} barrier=${leg.barrier} dur=${leg.duration}t stake=$0.35 payout=$${leg.payout}`);
+  log(`HL Buy OK: ${leg.type} ${contractId} barrier=${leg.barrier} dur=${leg.duration}m stake=$0.35 payout=$${leg.payout}`);
   try { derivTradeWs.send(JSON.stringify({ proposal_open_contract: 1, contract_id: Number(contractId), subscribe: 1, req_id: 8800 + (leg.type === 'HIGHER' ? 1 : 2) })); } catch {}
   return { ...leg, contractId: Number(contractId), profit: null, sold: false, entrySpot: null, exitSpot: null, sellPrice: null };
 }
@@ -520,7 +517,7 @@ async function derivSettleTrade({ pnl, exitReason, exitPrice, dbTradeId, balance
   deriv.lastResult = { type: 'HL_OVERLAP', pnl, outcome, entry: entryPrice, exit: exitPrice, contractId: String(contractId), balanceBefore, balanceAfter, exitReason, movement, entryKind: deriv.lastEntryKind, at: new Date().toISOString() };
   await deps.updateDerivTradeResult(dbTradeId, pnl, outcome, exitPrice, exitReason, movement);
   log(`${outcome} HL_OVERLAP ${exitReason} | PnL $${pnl} | Entry ${entryPrice} -> Exit ${exitPrice} | Bal ${balanceBefore} -> ${balanceAfter} | Today: ${deriv.tradesToday} W:${deriv.winsToday} L:${deriv.lossesToday} Daily:$${deriv.dailyPnl} | Session ${deriv.sessionEndsAt}: $${deriv.sessionPnl}`);
-  if (hlInfo) log(`HL MOVEMENT: dur=${hlInfo.duration}t off=±${hlInfo.offset} | H profit $${hlInfo.higher.profit} L profit $${hlInfo.lower.profit} | Inside=${hlInfo.inside} | Expected in +$${hlInfo.insideProfit} out -$${hlInfo.outsideLoss} BE ${(hlInfo.breakeven * 100).toFixed(1)}%`);
+  if (hlInfo) log(`HL MOVEMENT: dur=${hlInfo.duration}m off=±${hlInfo.offset} | H profit $${hlInfo.higher.profit} L profit $${hlInfo.lower.profit} | Inside=${hlInfo.inside} | Expected in +$${hlInfo.insideProfit} out -$${hlInfo.outsideLoss} BE ${(hlInfo.breakeven * 100).toFixed(1)}%`);
   derivClearAfterTrade();
   if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) { deriv.cooldownUntil = Date.now() + DERIV_DEFAULTS.COOLDOWN_MINUTES * 60 * 1000; deriv.cooldownReason = 'LOSS3'; log(`3 losses in a row - PAUSED 15m`); }
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) { deriv.sessionStoppedReason = 'PROFIT'; log(`Session profit hit - PAUSED`); }
@@ -539,17 +536,18 @@ async function checkHLExit(currentPrice) {
     deriv.lastTradePrice = currentPrice;
   }
   const elapsedMs = deriv.tradeStartedAt ? Date.now() - deriv.tradeStartedAt : 0;
-  if (!(deriv.hl.higher.sold && deriv.hl.lower.sold) && elapsedMs > 90000) {
-    log(`HL OVERDUE ${Math.round(elapsedMs / 1000)}s - polling both legs`);
+  const expectedMs = (deriv.hl.duration || 1) * 60 * 1000;
+  if (!(deriv.hl.higher.sold && deriv.hl.lower.sold) && elapsedMs > expectedMs + 60000) {
+    log(`HL OVERDUE ${Math.round(elapsedMs / 1000)}s expected ${deriv.hl.duration}m - polling both legs`);
     await derivFetchClosedInfo(deriv.hl.higher.contractId);
     await sleep(200);
     await derivFetchClosedInfo(deriv.hl.lower.contractId);
   }
   if (!(deriv.hl.higher.sold && deriv.hl.lower.sold)) {
-    if (elapsedMs > 180000) {
+    if (elapsedMs > expectedMs + 180000) {
       derivClosing = true;
       const pnlForce = getLivePnl();
-      log(`HL FORCE SETTLE 180s: H sold=${!!deriv.hl.higher.sold} L sold=${!!deriv.hl.lower.sold} PnL $${pnlForce}`);
+      log(`HL FORCE SETTLE: H sold=${!!deriv.hl.higher.sold} L sold=${!!deriv.hl.lower.sold} PnL $${pnlForce}`);
       const balanceAfter = await derivFetchBalance();
       await derivSettleTrade({ pnl: pnlForce, exitReason: 'HL_FORCE_CLEARED_TIMEOUT', exitPrice: deriv.derivExitSpot || currentPrice || deriv.entryPrice, dbTradeId: deriv._dbTradeId, balanceBefore: deriv.balance, balanceAfter });
     }
@@ -606,7 +604,7 @@ export async function derivPlaceTrade(a, b, c) {
       entryPrice: realEntry, exitPrice: realEntry, pnl: 0, outcome: 'PLACED',
       contractId: String(deriv.currentContractId), closedAt: new Date().toISOString(),
     });
-    log(`Bought HL_OVERLAP H ${boughtHigher.contractId} L ${boughtLower.contractId} | dur=${best.duration}t off=±${best.offset} | Entry ${realEntry} | Tunnel (${(realEntry - best.offset).toFixed(1)}, ${(realEntry + best.offset).toFixed(1)}) | In +$${best.insideProfit} Out -$${best.outsideLoss} BE ${(best.breakeven * 100).toFixed(1)}%`);
+    log(`Bought HL_OVERLAP H ${boughtHigher.contractId} L ${boughtLower.contractId} | dur=${best.duration}m off=±${best.offset} | Entry ${realEntry} | Tunnel (${(realEntry - best.offset).toFixed(1)}, ${(realEntry + best.offset).toFixed(1)}) | In +$${best.insideProfit} Out -$${best.outsideLoss} BE ${(best.breakeven * 100).toFixed(1)}%`);
     await deps.saveDerivToDb();
     return true;
   } catch (e) {
@@ -616,7 +614,8 @@ export async function derivPlaceTrade(a, b, c) {
       await derivWsSell(boughtHigher.contractId);
     }
     resetTradeState();
-    deriv.cooldownUntil = Date.now() + 30000; deriv.cooldownReason = 'WAIT20';
+    deriv.cooldownUntil = Date.now() + (/all proposals failed/.test(e.message) ? 300000 : 30000);
+    deriv.cooldownReason = 'WAIT20';
     try { await deps.saveDerivToDb(); } catch {}
     return false;
   } finally {
@@ -641,6 +640,6 @@ export async function onDerivPrice(price) {
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) return;
   if (deriv.sessionPnl <= -Math.abs(DERIV_DEFAULTS.SESSION_LOSS)) return;
   if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) return;
-  deriv.lastSignal = `HL_OVERLAP_SCAN | Step ${price.toFixed(1)} | $0.35/leg | dur ${DERIV_DEFAULTS.HL_DURATIONS.join('/')}t off ${DERIV_DEFAULTS.HL_OFFSETS.join('/')}`;
+  deriv.lastSignal = `HL_OVERLAP_SCAN | Step ${price.toFixed(1)} | $0.35/leg | dur ${DERIV_DEFAULTS.HL_DURATIONS.join('/')}m off ${DERIV_DEFAULTS.HL_OFFSETS.join('/')}`;
   await derivPlaceTrade(price, 'HL_OVERLAP_SMART');
 }
