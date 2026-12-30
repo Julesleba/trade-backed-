@@ -1,9 +1,9 @@
 // ==========================================
-// deriv.js - V22-HL-V10 - Higher/Lower Overlapping Channel - 1HZ10V
-// Step Index tunnel impossible (barrier +0.0 only). Switch to Volatility 10 (1s).
+// deriv.js - V23-HL-V10-TICK - Higher/Lower Overlapping Channel - 1HZ10V
+// FIX: Sort HIGHER/LOWER by expiry tick > intraday > daily.
+// V22 picked daily row (1d, absolute barrier). V23 picks tick 5t-10t.
 // HIGHER barrier -offset + LOWER barrier +offset, $0.35/leg $0.70 total
-// Durations from discovery, expected 5t/7t/10t
-// Offsets 0.05/0.10/0.15/0.20/0.30/0.40, barrier 2 decimals
+// Offsets 0.10/0.15/0.05/0.20/0.30/0.40/0.25/0.50, barrier 2 decimals
 // Sequential scan, cached setup, settle pair as ONE
 // Config: Daily +$3/-$2, Session +$0.30/-$0.50, 3 losses = 15m, 20s wait
 // UNTOUCHED: OTP WS, REAL PnL POC, Fresh Start KEEPS records, CLEAR 1234
@@ -155,25 +155,25 @@ function freshStartOnDeploy() {
   if (bootFreshDone) return Promise.resolve();
   if (bootFreshPromise) return bootFreshPromise;
   bootFreshPromise = (async () => {
-    log(`V22-HL FRESH START: Closing ALL open trades, KEEPING records`);
+    log(`V23-HL FRESH START: Closing ALL open trades, KEEPING records`);
     try {
       const openIds = (await derivFetchOpenContractIds()) || [];
-      log(`V22-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
+      log(`V23-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
       for (const id of openIds) {
         const balBefore = await derivFetchBalance();
         const sold = await derivWsSell(id);
         await sleep(4000);
         const balAfter = await derivFetchBalance();
         const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-        log(`V22-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
+        log(`V23-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
       }
-    } catch (e) { log(`V22-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+    } catch (e) { log(`V23-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
     const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
     resetTradeState();
     deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
     deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
     const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-    log(`V22-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | Session ${deriv.sessionEndsAt} | HL V10 $0.35/leg | ${getSymbol()}`);
+    log(`V23-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | Session ${deriv.sessionEndsAt} | HL V10 tick $0.35/leg | ${getSymbol()}`);
     try { await deps.saveDerivToDb(); } catch {}
     bootFreshDone = true;
   })();
@@ -406,8 +406,12 @@ async function hlDiscover() {
             log(`DISCOVER ${sym} ${c.contract_type}: minDur=${c.min_contract_duration} maxDur=${c.max_contract_duration} barrier=${c.barrier} expiry=${c.expiry_type}`);
           }
         }
-        const hi = arr.find((c) => c.contract_type === 'HIGHER');
-        const lo = arr.find((c) => c.contract_type === 'LOWER');
+        const byExpiry = (a, b) => {
+          const rank = { tick: 0, intraday: 1, daily: 2 };
+          return (rank[a.expiry_type] ?? 9) - (rank[b.expiry_type] ?? 9);
+        };
+        const hi = arr.filter((c) => c.contract_type === 'HIGHER').sort(byExpiry)[0];
+        const lo = arr.filter((c) => c.contract_type === 'LOWER').sort(byExpiry).find((c) => c.expiry_type === hi?.expiry_type);
         if (hi && lo && sym === getSymbol()) {
           const minD = parseDurationStr(hi.min_contract_duration);
           const maxD = parseDurationStr(hi.max_contract_duration);
@@ -694,6 +698,6 @@ export async function onDerivPrice(price) {
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) return;
   if (deriv.sessionPnl <= -Math.abs(DERIV_DEFAULTS.SESSION_LOSS)) return;
   if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) return;
-  deriv.lastSignal = `HL_OVERLAP_SCAN | V10 ${price} | $0.35/leg | HIGHER/LOWER`;
+  deriv.lastSignal = `HL_OVERLAP_SCAN | V10 ${price} | $0.35/leg | HIGHER/LOWER tick`;
   await derivPlaceTrade(price, 'HL_OVERLAP_SMART');
 }
