@@ -4,21 +4,43 @@ import WebSocket from 'ws';
 const SYMBOL = '1HZ10V';
 const TARGET = Number(process.env.BACKTEST_TICKS || 100000);
 const BATCH = 5000;
-const WS_URL = 'wss://ws.derivws.com/websockets/v3?app_id=1089';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const WS_URLS = [
+  'wss://api.derivws.com/trading/v1/options/ws/public',
+  `wss://ws.derivws.com/websockets/v3?app_id=${process.env.DERIV_APP_ID || '1089'}`,
+  'wss://ws.derivws.com/websockets/v3?app_id=1089',
+];
+
+async function connectAny() {
+  for (const url of WS_URLS) {
+    try {
+      console.log(`BACKTEST TRY CONNECT: ${url.split('?')[0]}`);
+      const ws = new WebSocket(url);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('connect timeout')), 15000);
+        ws.on('open', () => { clearTimeout(timer); resolve(); });
+        ws.on('error', (e) => { clearTimeout(timer); reject(e); });
+      });
+      console.log(`BACKTEST CONNECTED: ${url.split('?')[0]}`);
+      return ws;
+    } catch (e) {
+      console.log(`BACKTEST CONNECT FAIL: ${url.split('?')[0]} ${e.message}`);
+    }
+  }
+  throw new Error('all WS endpoints failed');
+}
 
 async function runBacktest() {
   console.log(`BACKTEST START: downloading ${TARGET} ticks ${SYMBOL}`);
-  const ws = new WebSocket(WS_URL);
-  await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
-  console.log('BACKTEST CONNECTED');
+  const ws = await connectAny();
 
   let reqId = 0;
   const send = (obj) => new Promise((resolve, reject) => {
     const id = ++reqId;
     const timer = setTimeout(() => reject(new Error('timeout')), 30000);
     const handler = (data) => {
-      const msg = JSON.parse(data.toString());
+      let msg;
+      try { msg = JSON.parse(data.toString()); } catch { return; }
       if (msg.req_id !== id) return;
       ws.off('message', handler);
       clearTimeout(timer);
@@ -35,7 +57,10 @@ async function runBacktest() {
     const res = await send({ ticks_history: SYMBOL, adjust_start_time: 1, count: BATCH, end, start: 1, style: 'ticks' });
     const times = res.history?.times || [];
     const prices = res.history?.prices || [];
-    if (!times.length) break;
+    if (!times.length) {
+      console.log(`BACKTEST NO HISTORY in response: ${JSON.stringify(res).slice(0, 500)}`);
+      break;
+    }
     const batch = times.map((t, i) => ({ time: Number(t), price: Number(prices[i]) }));
     all = batch.concat(all);
     end = batch[0].time - 1;
@@ -43,6 +68,8 @@ async function runBacktest() {
     await sleep(500);
   }
   ws.close();
+
+  if (!all.length) throw new Error('downloaded 0 ticks, see NO HISTORY log above');
 
   const map = new Map();
   for (const t of all) map.set(t.time, t.price);
