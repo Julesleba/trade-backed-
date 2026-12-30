@@ -1,39 +1,35 @@
-// hl-backtest-once.js - standalone backtest, does not trade, does not touch deriv.js
+// hl-ev-scanner.js content in hl-backtest-once.js - live payout vs backtest probability
 import WebSocket from 'ws';
 
 const SYMBOL = '1HZ10V';
-const TARGET = Number(process.env.BACKTEST_TICKS || 100000);
-const BATCH = 2000;
+const STAKE = 0.35;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const WS_URLS = [
-  'wss://api.derivws.com/trading/v1/options/ws/public',
-  `wss://ws.derivws.com/websockets/v3?app_id=${process.env.DERIV_APP_ID || '1089'}`,
-  'wss://ws.derivws.com/websockets/v3?app_id=1089',
-];
 
-async function connectAny() {
-  for (const url of WS_URLS) {
-    try {
-      console.log(`BACKTEST TRY CONNECT: ${url.split('?')[0]}`);
-      const ws = new WebSocket(url);
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('connect timeout')), 15000);
-        ws.on('open', () => { clearTimeout(timer); resolve(); });
-        ws.on('error', (e) => { clearTimeout(timer); reject(e); });
-      });
-      console.log(`BACKTEST CONNECTED: ${url.split('?')[0]}`);
-      return ws;
-    } catch (e) {
-      console.log(`BACKTEST CONNECT FAIL: ${url.split('?')[0]} ${e.message}`);
-    }
-  }
-  throw new Error('all WS endpoints failed');
+// Backtest inside probability from 100,000 ticks
+const PROB = {
+  '5t': { '0.05': 0.1040, '0.10': 0.1966, '0.15': 0.3053, '0.20': 0.3904, '0.25': 0.4857, '0.30': 0.5599, '0.40': 0.6996, '0.50': 0.8072 },
+  '7t': { '0.05': 0.0888, '0.10': 0.1688, '0.15': 0.2624, '0.20': 0.3355, '0.25': 0.4217, '0.30': 0.4881, '0.40': 0.6174, '0.50': 0.7266 },
+  '10t': { '0.05': 0.0745, '0.10': 0.1405, '0.15': 0.2185, '0.20': 0.2826, '0.25': 0.3564, '0.30': 0.4142, '0.40': 0.5347, '0.50': 0.6399 },
+};
+const OFFSETS = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50];
+const DURATIONS = [5, 7, 10];
+
+async function connect() {
+  const url = 'wss://api.derivws.com/trading/v1/options/ws/public';
+  console.log(`EVSCAN TRY CONNECT: ${url}`);
+  const ws = new WebSocket(url);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('connect timeout')), 15000);
+    ws.on('open', () => { clearTimeout(timer); resolve(); });
+    ws.on('error', (e) => { clearTimeout(timer); reject(e); });
+  });
+  console.log('EVSCAN CONNECTED');
+  return ws;
 }
 
-async function runBacktest() {
-  console.log(`BACKTEST START: downloading ${TARGET} ticks ${SYMBOL} slow mode rate-limit safe`);
-  let ws = await connectAny();
-
+async function run() {
+  console.log('EVSCAN START live payout vs backtest inside probability');
+  const ws = await connect();
   let reqId = 0;
   const send = (obj) => new Promise((resolve, reject) => {
     const id = ++reqId;
@@ -51,85 +47,56 @@ async function runBacktest() {
     ws.send(JSON.stringify({ ...obj, req_id: id }));
   });
 
-  let all = [];
-  let end = 'latest';
-  let rateLimitRetries = 0;
-
-  while (all.length < TARGET) {
-    try {
-      const res = await send({ ticks_history: SYMBOL, adjust_start_time: 1, count: BATCH, end, start: 1, style: 'ticks' });
-      const times = res.history?.times || [];
-      const prices = res.history?.prices || [];
-      if (!times.length) {
-        console.log(`BACKTEST NO HISTORY in response: ${JSON.stringify(res).slice(0, 500)}`);
-        break;
-      }
-      const batch = times.map((t, i) => ({ time: Number(t), price: Number(prices[i]) }));
-      all = batch.concat(all);
-      end = batch[0].time - 1;
-      rateLimitRetries = 0;
-      console.log(`BACKTEST DOWNLOAD total ${all.length}/${TARGET} oldest ${new Date(batch[0].time * 1000).toISOString()}`);
-      await sleep(7000);
-    } catch (e) {
-      console.log(`BACKTEST DOWNLOAD ERROR at ${all.length} ticks: ${e.message}`);
-      if (/RateLimit/i.test(e.message) && rateLimitRetries < 20) {
-        rateLimitRetries++;
-        console.log(`BACKTEST RATE LIMIT retry ${rateLimitRetries}/20 waiting 65s...`);
-        await sleep(65000);
-        try { ws.close(); } catch {}
-        ws = await connectAny();
-        continue;
-      }
-      if (all.length >= 10000) {
-        console.log(`BACKTEST PARTIAL: simulating with ${all.length} ticks already downloaded`);
-        break;
-      }
-      throw e;
-    }
-  }
-  try { ws.close(); } catch {}
-
-  if (!all.length) throw new Error('downloaded 0 ticks');
-
-  const map = new Map();
-  for (const t of all) map.set(t.time, t.price);
-  const ticks = [...map.entries()].sort((a, b) => a[0] - b[0]).map(([time, price]) => ({ time, price }));
-  console.log(`BACKTEST FINAL ticks ${ticks.length} range ${new Date(ticks[0].time * 1000).toISOString()} to ${new Date(ticks[ticks.length - 1].time * 1000).toISOString()}`);
-
-  const offsets = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50];
-  const durations = [5, 7, 10];
-
-  console.log('BACKTEST HL SIMULATION every tick entry payout win +0.40 loss -0.15 BE 27.3%');
-  for (const dur of durations) {
-    for (const off of offsets) {
-      let wins = 0, total = 0;
-      for (let i = 0; i + dur < ticks.length; i++) {
-        total++;
-        if (Math.abs(ticks[i + dur].price - ticks[i].price) <= off) wins++;
-      }
-      const rate = wins / total * 100;
-      const pnl150 = wins / total * 150 * 0.40 - (1 - wins / total) * 150 * 0.15;
-      console.log(`BACKTEST ${dur}t offset ±${off.toFixed(2)} inside ${rate.toFixed(2)}% wins ${wins}/${total} PnLper150 $${pnl150.toFixed(2)}`);
-    }
+  async function proposal(type, offset, dur) {
+    const barrier = type === 'HIGHER' ? `-${offset.toFixed(2)}` : `+${offset.toFixed(2)}`;
+    const res = await send({
+      proposal: 1, amount: STAKE, basis: 'stake',
+      contract_type: type, currency: 'USD',
+      underlying_symbol: SYMBOL, duration: dur, duration_unit: 't',
+      barrier,
+    });
+    const p = res.proposal || {};
+    return { payout: Number(p.payout), ask: Number(p.ask_price ?? STAKE), spot: Number(p.spot) };
   }
 
-  console.log('BACKTEST BOT TIMING entry every 29 ticks');
-  for (const dur of durations) {
-    for (const off of offsets) {
-      let wins = 0, total = 0;
-      for (let i = 0; i + dur < ticks.length; i += 29) {
-        total++;
-        if (Math.abs(ticks[i + dur].price - ticks[i].price) <= off) wins++;
+  const results = [];
+  for (const dur of DURATIONS) {
+    for (const off of OFFSETS) {
+      try {
+        const h = await proposal('HIGHER', off, dur);
+        await sleep(700);
+        const l = await proposal('LOWER', off, dur);
+        await sleep(700);
+        const insideProfit = Number((h.payout + l.payout - 0.70).toFixed(4));
+        const outsideLoss = Number((0.70 - Math.min(h.payout, l.payout)).toFixed(4));
+        const denom = insideProfit + outsideLoss;
+        const breakeven = denom > 0 ? outsideLoss / denom : 1;
+        const prob = PROB[`${dur}t`][off.toFixed(2)];
+        const ev = prob * insideProfit - (1 - prob) * outsideLoss;
+        const row = { dur, off, payH: h.payout, payL: l.payout, insideProfit, outsideLoss, breakeven, prob, ev };
+        results.push(row);
+        console.log(`EVSCAN ${dur}t off ±${off.toFixed(2)} payH $${h.payout} payL $${l.payout} in +$${insideProfit} out -$${outsideLoss} BE ${(breakeven * 100).toFixed(1)}% trueInside ${(prob * 100).toFixed(2)}% EV $${ev.toFixed(4)}/trade EV150 $${(ev * 150).toFixed(2)}`);
+      } catch (e) {
+        console.log(`EVSCAN SKIP ${dur}t off ±${off.toFixed(2)}: ${e.message}`);
+        await sleep(3000);
       }
-      console.log(`BACKTEST29 ${dur}t offset ±${off.toFixed(2)} inside ${(wins / total * 100).toFixed(2)}% W:${wins} L:${total - wins} PnL $${(wins * 0.40 - (total - wins) * 0.15).toFixed(2)}`);
     }
   }
-  console.log('BACKTEST DONE copy all BACKTEST lines, then restore Start Command');
+  ws.close();
+
+  results.sort((a, b) => b.ev - a.ev);
+  console.log('EVSCAN BEST TO WORST');
+  for (const r of results) {
+    console.log(`EVBEST ${r.dur}t off ±${r.off.toFixed(2)} EV $${r.ev.toFixed(4)}/trade EV150 $${(r.ev * 150).toFixed(2)} BE ${(r.breakeven * 100).toFixed(1)}% true ${(r.prob * 100).toFixed(2)}% in +$${r.insideProfit} out -$${r.outsideLoss}`);
+  }
+  if (results.length && results[0].ev > 0) console.log(`EVSCAN VERDICT: POSITIVE setup exists ${results[0].dur}t ±${results[0].off.toFixed(2)} EV $${results[0].ev.toFixed(4)}/trade`);
+  else console.log('EVSCAN VERDICT: ALL setups negative EV at current payout, two-in-one is priced trap unless regime filter raises inside%');
+  console.log('EVSCAN DONE copy all EVSCAN and EVBEST lines');
 }
 
-runBacktest()
-  .catch((e) => console.log(`BACKTEST FAIL: ${e.message}`))
+run()
+  .catch((e) => console.log(`EVSCAN FAIL: ${e.message}`))
   .finally(() => {
-    console.log('BACKTEST KEEPALIVE: waiting, restore Start Command to restart bot');
+    console.log('EVSCAN KEEPALIVE: waiting, restore Start Command yarn start to restart bot');
     setInterval(() => {}, 60000);
   });
