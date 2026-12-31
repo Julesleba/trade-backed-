@@ -23,10 +23,15 @@ export const DERIV_DEFAULTS = {
   EMA_PERIOD: 20,
   POST_TRADE_WAIT_MS: 20000,
   HL_OFFSETS: [0.10, 0.15, 0.05, 0.20, 0.30, 0.40, 0.25, 0.50],
-  HL_BOOK_INSIDE: 0.05,
-  HL_BOOK_BREAKEVEN: 0.75,
-  HL_MIN_HISTORY: 20,
-  HL_MAX_LEG_SKEW: 0.35,
+  HL_TARGET_WIN: 0.40,
+  HL_MAX_LOSS: 0.15,
+  HL_BOOK_INSIDE: 0.40,
+  HL_BOOK_BREAKEVEN: 0.70,
+  HL_MIN_HISTORY: 30,
+  HL_MAX_DRIFT: 0.65,
+  HL_MAX_NOISE_RATIO: 0.45,
+  HL_MAX_EMA_STRETCH: 0.25,
+  HL_MAX_LEG_SKEW: 0.30,
   MAX_CONSEC_LOSSES: 3,
   DAILY_LOSS: Number(process.env.DERIV_DAILY_LOSS || 2.00),
   DAILY_PROFIT: Number(process.env.DERIV_DAILY_PROFIT || 3.00),
@@ -303,6 +308,22 @@ function applyDerivRealPoc(poc) {
   if (total < (deriv.tradeLowestPnl ?? 0)) deriv.tradeLowestPnl = total;
   deriv.tradeFallFromPeak = Number(((deriv.tradePeakPnl || 0) - total).toFixed(4));
   if (isSold) log(`HL LEG CLOSED: ${leg.type} ${poc.contract_id} profit $${leg.profit} | Pair $${total} | H sold=${!!deriv.hl.higher.sold} L sold=${!!deriv.hl.lower.sold}`);
+  if (!derivClosing && total <= -Math.abs(DERIV_DEFAULTS.HL_MAX_LOSS)) {
+    derivClosing = true;
+    const ids = [deriv.hl.higher?.contractId, deriv.hl.lower?.contractId].filter(Boolean);
+    log(`HL LOSS GUARD (-$${DERIV_DEFAULTS.HL_MAX_LOSS}): closing legs ${ids.join(',')}`);
+    (async () => {
+      const balBefore = deriv.balance;
+      for (const id of ids) {
+        const legRef = hlLegById(id);
+        if (legRef && !legRef.sold) await derivWsSell(id);
+      }
+      await sleep(1200);
+      const balAfter = await derivFetchBalance();
+      const pnl = Number((((deriv.hl?.higher?.profit || 0) + (deriv.hl?.lower?.profit || 0)) || total).toFixed(4));
+      await derivSettleTrade({ pnl, exitReason: 'HL_MAX_LOSS_GUARD', exitPrice: deriv.lastTradePrice || deriv.entryPrice, dbTradeId: deriv._dbTradeId, balanceBefore, balanceAfter });
+    })().catch((e) => { log(`HL LOSS GUARD ERR: ${e.message}`); derivClosing = false; });
+  }
 }
 async function connectDerivTradeWsViaUrl(wsUrl, appIdLabel) {
   if (derivTradeWs && derivTradeWs.readyState === WebSocket.OPEN && derivTradeWsAuthorized) return derivTradeWs;
@@ -439,7 +460,7 @@ async function hlDiscover() {
 // ---- CHART / TIMING SELECTIVITY GATE ----
 function getTickMetrics(prices) {
   if (!Array.isArray(prices) || prices.length < 2) {
-    return { count: prices?.length || 0, avgMove: 0, range: 0, driftRatio: 1 };
+    return { count: prices?.length || 0, avgMove: 0, range: 0, driftRatio: 1, emaStretch: Infinity };
   }
   const win = prices.slice(-DERIV_DEFAULTS.HL_MIN_HISTORY);
   let sumMove = 0;
@@ -454,7 +475,10 @@ function getTickMetrics(prices) {
   const range = maxP - minP;
   const netMove = Math.abs(win[win.length - 1] - win[0]);
   const driftRatio = range > 0 ? netMove / range : 1;
-  return { count: win.length, avgMove, range, driftRatio };
+  const ema = calcDerivEMA20(prices, deriv.ema20);
+  deriv.ema20 = ema; deriv.ema20Value = ema;
+  const emaStretch = ema ? Math.abs(win[win.length - 1] - ema) : Infinity;
+  return { count: win.length, avgMove, range, driftRatio, emaStretch };
 }
 function passesTimingGate(tickPrice, offset) {
   const m = getTickMetrics(deriv.priceHistory);
@@ -462,12 +486,16 @@ function passesTimingGate(tickPrice, offset) {
     log(`HL GATE SKIP: need ${DERIV_DEFAULTS.HL_MIN_HISTORY} ticks, have ${m.count}`);
     return false;
   }
-  if (m.driftRatio > 0.85) {
-    log(`HL GATE SKIP: strong trend drift=${m.driftRatio.toFixed(2)} @ ${tickPrice}`);
+  if (m.driftRatio > DERIV_DEFAULTS.HL_MAX_DRIFT) {
+    log(`HL GATE SKIP: drift=${m.driftRatio.toFixed(2)} > ${DERIV_DEFAULTS.HL_MAX_DRIFT} @ ${tickPrice}`);
     return false;
   }
-  if (offset > 0 && m.avgMove > offset * 0.6) {
-    log(`HL GATE SKIP: avgMove=${m.avgMove.toFixed(4)} > 60% of offset=${offset}`);
+  if (offset > 0 && m.avgMove > offset * DERIV_DEFAULTS.HL_MAX_NOISE_RATIO) {
+    log(`HL GATE SKIP: avgMove=${m.avgMove.toFixed(4)} > ${(DERIV_DEFAULTS.HL_MAX_NOISE_RATIO * 100).toFixed(0)}% of offset=${offset}`);
+    return false;
+  }
+  if (m.emaStretch > DERIV_DEFAULTS.HL_MAX_EMA_STRETCH) {
+    log(`HL GATE SKIP: emaStretch=${m.emaStretch.toFixed(4)} > ${DERIV_DEFAULTS.HL_MAX_EMA_STRETCH}`);
     return false;
   }
   return true;
@@ -499,6 +527,14 @@ async function hlScanPair(offset, dur) {
   const breakeven = denom > 0 ? outsideLoss / denom : 1;
   return { duration: dur.value, durationUnit: dur.unit, durationLabel: `${dur.value}${dur.unit}`, durationMs: durationMs(dur), offset, higher: h, lower: l, totalStake, insideProfit, outsideLoss, legSkew, breakeven };
 }
+function meetsFixedTarget(r) {
+  return (
+    r.insideProfit >= DERIV_DEFAULTS.HL_TARGET_WIN &&
+    r.outsideLoss <= DERIV_DEFAULTS.HL_MAX_LOSS &&
+    r.breakeven <= DERIV_DEFAULTS.HL_BOOK_BREAKEVEN &&
+    r.legSkew <= DERIV_DEFAULTS.HL_MAX_LEG_SKEW
+  );
+}
 async function hlScanBest(tickPrice) {
   await hlDiscover();
   await connectDerivTradeWs();
@@ -506,7 +542,7 @@ async function hlScanBest(tickPrice) {
     try {
       const cached = await hlScanPair(hlCachedSetup.offset, hlCachedSetup.dur);
       log(`HL CACHED @ ${tickPrice}: dur=${cached.durationLabel} off=±${cached.offset} payH=$${cached.higher.payout} payL=$${cached.lower.payout} in=+$${cached.insideProfit} out=-$${cached.outsideLoss} BE=${(cached.breakeven * 100).toFixed(1)}%`);
-      if (cached.insideProfit > 0 && cached.breakeven <= DERIV_DEFAULTS.HL_BOOK_BREAKEVEN && cached.legSkew <= DERIV_DEFAULTS.HL_MAX_LEG_SKEW && passesTimingGate(tickPrice, cached.offset)) {
+      if (meetsFixedTarget(cached) && passesTimingGate(tickPrice, cached.offset)) {
         return cached;
       }
       hlCachedSetup = null;
@@ -526,9 +562,9 @@ async function hlScanBest(tickPrice) {
         const r = await hlScanPair(offset, dur);
         results.push(r);
         log(`HL SCAN: dur=${r.durationLabel} off=±${offset} payH=$${r.higher.payout} payL=$${r.lower.payout} in=+$${r.insideProfit} out=-$${r.outsideLoss} BE=${(r.breakeven * 100).toFixed(1)}%`);
-        if (r.insideProfit >= DERIV_DEFAULTS.HL_BOOK_INSIDE && r.breakeven <= DERIV_DEFAULTS.HL_BOOK_BREAKEVEN && r.legSkew <= DERIV_DEFAULTS.HL_MAX_LEG_SKEW) {
+        if (meetsFixedTarget(r)) {
           hlCachedSetup = { offset, dur };
-          log(`HL BOOK NOW: dur=${r.durationLabel} off=±${offset} BE=${(r.breakeven * 100).toFixed(1)}% cached`);
+          log(`HL BOOK NOW: dur=${r.durationLabel} off=±${offset} in=+$${r.insideProfit} out=-$${r.outsideLoss} cached`);
           return r;
         }
       } catch (e) {
@@ -538,16 +574,10 @@ async function hlScanBest(tickPrice) {
       await sleep(250);
     }
   }
-  if (!results.length) {
-    if (gatedSkips > 0) throw new Error(`HL_GATE_BLOCKED: skipped ${gatedSkips} setup(s) by timing gate`);
-    throw new Error('HL scan: all proposals failed sequentially');
+  if (gatedSkips > 0 && !results.length) {
+    throw new Error(`HL_GATE_BLOCKED: skipped ${gatedSkips} setup(s) by timing gate`);
   }
-  results.sort((a, b) => (a.breakeven - b.breakeven) || (b.insideProfit - a.insideProfit));
-  const bestDur = { value: results[0].duration, unit: results[0].durationUnit };
-  const fresh = await hlScanPair(results[0].offset, bestDur);
-  hlCachedSetup = { offset: fresh.offset, dur: bestDur };
-  log(`HL BEST @ ${tickPrice}: dur=${fresh.durationLabel} off=±${fresh.offset} in=+$${fresh.insideProfit} out=-$${fresh.outsideLoss} BE=${(fresh.breakeven * 100).toFixed(1)}%${fresh.insideProfit <= 0 ? ' WARNING inside <= 0' : ''}`);
-  return fresh;
+  throw new Error(`HL_NO_TARGET_SETUP: no pair met win>=$${DERIV_DEFAULTS.HL_TARGET_WIN} & loss<=$${DERIV_DEFAULTS.HL_MAX_LOSS}`);
 }
 async function hlBuyLeg(leg) {
   const buyRes = await derivTradeWsSend({ buy: leg.id, price: leg.askPrice });
@@ -674,7 +704,7 @@ export async function derivPlaceTrade(a, b, c) {
   let boughtHigher = null;
   try {
     const balanceBefore = await derivFetchBalance();
-    log(`HL OVERLAP SCAN+BOOK @ ${tickPrice} | $0.35/leg $0.70 total | Bal: ${balanceBefore ?? 'unknown'}`);
+    log(`HL OVERLAP SCAN+BOOK @ ${tickPrice} | target +$${DERIV_DEFAULTS.HL_TARGET_WIN}/-$${DERIV_DEFAULTS.HL_MAX_LOSS} | Bal: ${balanceBefore ?? 'unknown'}`);
     const best = await hlScanBest(tickPrice);
     deriv.inTrade = true; deriv.currentType = 'HL_OVERLAP'; deriv.entryPrice = tickPrice;
     deriv.livePnl = 0; deriv.peakPnl = 0; deriv.adverseCount = 0; deriv.lastTradePrice = tickPrice;
@@ -720,8 +750,8 @@ export async function derivPlaceTrade(a, b, c) {
     }
     resetTradeState();
     const isHardMiss = /HL_NOT_OFFERED/.test(e.message);
-    const isGateSkip = /HL_GATE_BLOCKED/.test(e.message);
-    deriv.cooldownUntil = Date.now() + (isHardMiss ? 3600000 : (isGateSkip ? 10000 : 30000));
+    const isGateSkip = /HL_GATE_BLOCKED|HL_NO_TARGET_SETUP/.test(e.message);
+    deriv.cooldownUntil = Date.now() + (isHardMiss ? 3600000 : (isGateSkip ? 20000 : 30000));
     deriv.cooldownReason = 'WAIT20';
     try { await deps.saveDerivToDb(); } catch {}
     return false;
