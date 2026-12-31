@@ -518,9 +518,10 @@ async function hlScanBest(tickPrice) {
     }
   }
   const results = [];
+  let gatedSkips = 0;
   for (const dur of hlConfig.durations) {
     for (const offset of DERIV_DEFAULTS.HL_OFFSETS) {
-      if (!passesTimingGate(tickPrice, offset)) continue;
+      if (!passesTimingGate(tickPrice, offset)) { gatedSkips += 1; continue; }
       try {
         const r = await hlScanPair(offset, dur);
         results.push(r);
@@ -537,7 +538,10 @@ async function hlScanBest(tickPrice) {
       await sleep(250);
     }
   }
-  if (!results.length) throw new Error('HL scan: all proposals failed sequentially');
+  if (!results.length) {
+    if (gatedSkips > 0) throw new Error(`HL_GATE_BLOCKED: skipped ${gatedSkips} setup(s) by timing gate`);
+    throw new Error('HL scan: all proposals failed sequentially');
+  }
   results.sort((a, b) => (a.breakeven - b.breakeven) || (b.insideProfit - a.insideProfit));
   const bestDur = { value: results[0].duration, unit: results[0].durationUnit };
   const fresh = await hlScanPair(results[0].offset, bestDur);
@@ -665,6 +669,7 @@ export async function derivPlaceTrade(a, b, c) {
   const entryKind = typeof a === 'number' ? (b || 'HL_OVERLAP') : (c || 'HL_OVERLAP');
   if (deriv.inTrade || deriv.hlScanning || derivClosing) return false;
   if (deriv.cooldownUntil && Date.now() < deriv.cooldownUntil) return false;
+  if (deriv.priceHistory.length < DERIV_DEFAULTS.HL_MIN_HISTORY) return false;
   deriv.hlScanning = true;
   let boughtHigher = null;
   try {
@@ -714,7 +719,9 @@ export async function derivPlaceTrade(a, b, c) {
       await derivWsSell(boughtHigher.contractId);
     }
     resetTradeState();
-    deriv.cooldownUntil = Date.now() + (/HL_NOT_OFFERED|all proposals failed/.test(e.message) ? 3600000 : 30000);
+    const isHardMiss = /HL_NOT_OFFERED/.test(e.message);
+    const isGateSkip = /HL_GATE_BLOCKED/.test(e.message);
+    deriv.cooldownUntil = Date.now() + (isHardMiss ? 3600000 : (isGateSkip ? 10000 : 30000));
     deriv.cooldownReason = 'WAIT20';
     try { await deps.saveDerivToDb(); } catch {}
     return false;
@@ -740,6 +747,10 @@ export async function onDerivPrice(price) {
   if (deriv.sessionPnl >= DERIV_DEFAULTS.SESSION_PROFIT) return;
   if (deriv.sessionPnl <= -Math.abs(DERIV_DEFAULTS.SESSION_LOSS)) return;
   if (deriv.consecutiveLosses >= DERIV_DEFAULTS.MAX_CONSEC_LOSSES) return;
+  if (deriv.priceHistory.length < DERIV_DEFAULTS.HL_MIN_HISTORY) {
+    deriv.lastSignal = `HL_WARMUP | ${deriv.priceHistory.length}/${DERIV_DEFAULTS.HL_MIN_HISTORY} ticks`;
+    return;
+  }
   deriv.lastSignal = `HL_OVERLAP_SCAN | V10 ${price} | $0.35/leg | HIGHER/LOWER tick`;
   await derivPlaceTrade(price, 'HL_OVERLAP_SMART');
 }
