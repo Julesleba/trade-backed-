@@ -1,8 +1,10 @@
 // ==========================================
-// deriv.js - V26.1-HL-CAREFUL - Higher/Lower Overlapping Channel - 1HZ10V
+// deriv.js - V26.2-HL-CAREFUL - Higher/Lower Overlapping Channel - 1HZ10V
 // LOCKED: 5t only, offset +-0.10 only, $0.35/leg $0.70 total
-// CHART GATE CALIBRATED price~9784: range20<=0.85 range10<=0.55
-//   lastJump<=0.15 maxJump10<=0.28 trend10<=0.28 insideEst>=30%
+// SCORE GATE: pass 5 of 6 conditions, calibrated price~9784
+//   range20<=1.00 range10<=0.65 lastJump<=0.20 maxJump10<=0.35
+//   trend10<=0.35 insideEst>=26%
+// HARD REJECT: range20>1.40 OR lastJump>0.35 OR insideEst<22%
 // QUOTE: inside >=$0.40, outside <=$0.15, BE <=28%, spotDiff<=0.10, confirmed twice
 // SESSION: +$0.40 target / -$1.00 loss pause till next 2h session
 // UNTOUCHED: OTP WS, REAL PnL POC, Fresh Start KEEPS records, CLEAR 1234
@@ -18,9 +20,11 @@ export const DERIV_DEFAULTS = {
   MULTIPLIER: Number(process.env.DERIV_MULTIPLIER || 750),
   EMA_PERIOD: 20, POST_TRADE_WAIT_MS: 20000, HL_OFFSETS: [0.10],
   HL_BOOK_INSIDE: 0.40, HL_MAX_OUTSIDE: 0.15, HL_BOOK_BREAKEVEN: 0.28,
-  GATE_MIN_HISTORY: 80, GATE_RANGE20: 0.85, GATE_RANGE10: 0.55,
-  GATE_LAST_JUMP: 0.15, GATE_MAX_JUMP10: 0.28, GATE_TREND10: 0.28,
-  GATE_MIN_INSIDE_EST: 0.30, GATE_MAX_SPOT_DIFF: 0.10,
+  GATE_MIN_HISTORY: 80, GATE_MIN_SCORE: 5,
+  GATE_RANGE20: 1.00, GATE_RANGE10: 0.65,
+  GATE_LAST_JUMP: 0.20, GATE_MAX_JUMP10: 0.35, GATE_TREND10: 0.35,
+  GATE_MIN_INSIDE_EST: 0.26, GATE_MAX_SPOT_DIFF: 0.10,
+  GATE_HARD_RANGE20: 1.40, GATE_HARD_LAST_JUMP: 0.35, GATE_HARD_MIN_INSIDE_EST: 0.22,
   MAX_CONSEC_LOSSES: 3,
   DAILY_LOSS: Number(process.env.DERIV_DAILY_LOSS || 2.00),
   DAILY_PROFIT: Number(process.env.DERIV_DAILY_PROFIT || 3.00),
@@ -90,7 +94,7 @@ export function calcDerivEMA20(prices, prevEma) {
   }
   return Number((prices[prices.length - 1] * k + ema * (1 - k)).toFixed(4));
 }
-// ---- CHART GATE ----
+// ---- SCORE CHART GATE 5/6 ----
 function estimateInsideChance(history, offset = 0.10, ticks = 5) {
   if (!history || history.length < DERIV_DEFAULTS.GATE_MIN_HISTORY) return null;
   let inside = 0, total = 0;
@@ -99,8 +103,7 @@ function estimateInsideChance(history, offset = 0.10, ticks = 5) {
 }
 export function hlChartGate(history, price) {
   const h = history || [];
-  const fail = (reason, m = {}) => ({ ok: false, reason: `GATE SIT OUT: ${reason}`, ...m });
-  if (h.length < DERIV_DEFAULTS.GATE_MIN_HISTORY) return fail(`warming history ${h.length}/${DERIV_DEFAULTS.GATE_MIN_HISTORY}`);
+  if (h.length < DERIV_DEFAULTS.GATE_MIN_HISTORY) return { ok: false, score: 0, reason: `GATE SIT OUT: warming history ${h.length}/${DERIV_DEFAULTS.GATE_MIN_HISTORY}` };
   const last20 = h.slice(-20), last10 = h.slice(-10);
   const range20 = Math.max(...last20) - Math.min(...last20);
   const range10 = Math.max(...last10) - Math.min(...last10);
@@ -110,13 +113,22 @@ export function hlChartGate(history, price) {
   const trend10 = Math.abs(h[h.length - 1] - h[h.length - 10]);
   const est = estimateInsideChance(h);
   const m = { range20: +range20.toFixed(4), range10: +range10.toFixed(4), lastJump: +lastJump.toFixed(4), maxJump10: +maxJump10.toFixed(4), trend10: +trend10.toFixed(4), insideEst: est === null ? null : +est.toFixed(4), price };
-  if (range20 > DERIV_DEFAULTS.GATE_RANGE20) return fail(`range20 ${m.range20} > ${DERIV_DEFAULTS.GATE_RANGE20}`, m);
-  if (range10 > DERIV_DEFAULTS.GATE_RANGE10) return fail(`range10 ${m.range10} > ${DERIV_DEFAULTS.GATE_RANGE10}`, m);
-  if (lastJump > DERIV_DEFAULTS.GATE_LAST_JUMP) return fail(`lastJump ${m.lastJump} > ${DERIV_DEFAULTS.GATE_LAST_JUMP}`, m);
-  if (maxJump10 > DERIV_DEFAULTS.GATE_MAX_JUMP10) return fail(`maxJump10 ${m.maxJump10} > ${DERIV_DEFAULTS.GATE_MAX_JUMP10}`, m);
-  if (trend10 > DERIV_DEFAULTS.GATE_TREND10) return fail(`trend10 ${m.trend10} > ${DERIV_DEFAULTS.GATE_TREND10}`, m);
-  if (est === null || est < DERIV_DEFAULTS.GATE_MIN_INSIDE_EST) return fail(`insideEst ${est === null ? 'null' : (est * 100).toFixed(1) + '%'} < ${(DERIV_DEFAULTS.GATE_MIN_INSIDE_EST * 100).toFixed(0)}%`, m);
-  return { ok: true, reason: `GATE PASS range20=${m.range20} range10=${m.range10} jump=${m.lastJump} maxJump=${m.maxJump10} trend10=${m.trend10} insideEst=${(est * 100).toFixed(1)}%`, ...m };
+  const checks = [
+    ['range20', range20 <= DERIV_DEFAULTS.GATE_RANGE20],
+    ['range10', range10 <= DERIV_DEFAULTS.GATE_RANGE10],
+    ['lastJump', lastJump <= DERIV_DEFAULTS.GATE_LAST_JUMP],
+    ['maxJump10', maxJump10 <= DERIV_DEFAULTS.GATE_MAX_JUMP10],
+    ['trend10', trend10 <= DERIV_DEFAULTS.GATE_TREND10],
+    ['insideEst', est !== null && est >= DERIV_DEFAULTS.GATE_MIN_INSIDE_EST],
+  ];
+  const score = checks.filter(([, ok]) => ok).length;
+  const failed = checks.filter(([, ok]) => !ok).map(([name]) => name).join(',') || 'none';
+  const hardFail = range20 > DERIV_DEFAULTS.GATE_HARD_RANGE20 ? `range20 ${m.range20} > hard ${DERIV_DEFAULTS.GATE_HARD_RANGE20}`
+    : lastJump > DERIV_DEFAULTS.GATE_HARD_LAST_JUMP ? `lastJump ${m.lastJump} > hard ${DERIV_DEFAULTS.GATE_HARD_LAST_JUMP}`
+    : (est === null || est < DERIV_DEFAULTS.GATE_HARD_MIN_INSIDE_EST) ? `insideEst ${est === null ? 'null' : (est * 100).toFixed(1) + '%'} < hard 22%` : null;
+  if (hardFail) return { ok: false, score, failed, reason: `GATE SIT OUT HARD: ${hardFail} score=${score}/6 failed=${failed}`, ...m };
+  if (score < DERIV_DEFAULTS.GATE_MIN_SCORE) return { ok: false, score, failed, reason: `GATE SIT OUT: score=${score}/6 need 5 failed=${failed}`, ...m };
+  return { ok: true, score, failed, reason: `GATE PASS score=${score}/6 failed=${failed} range20=${m.range20} range10=${m.range10} jump=${m.lastJump} maxJump=${m.maxJump10} trend10=${m.trend10} insideEst=${(est * 100).toFixed(1)}%`, ...m };
 }
 function getSessionInfo() {
   const now = new Date();
@@ -155,7 +167,7 @@ export async function resetDerivDaily(newDateStr) {
   deriv.gateStats = { pass: 0, sitOut: 0, booked: 0, inside: 0, outside: 0 };
   if (!deriv.inTrade) resetTradeState();
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel;
-  log(`New day (${newDateStr}). V26.1-HL-CAREFUL 5t +-0.10 $0.35/leg | Gate ON | Session +$0.40/-$1.00`);
+  log(`New day (${newDateStr}). V26.2-HL-CAREFUL score5/6 5t +-0.10 $0.35/leg | Session +$0.40/-$1.00`);
   await deps.saveDerivToDb();
 }
 export async function clearDerivDailyLimit(code) {
@@ -174,22 +186,22 @@ function freshStartOnDeploy() {
   if (bootFreshDone) return Promise.resolve();
   if (bootFreshPromise) return bootFreshPromise;
   bootFreshPromise = (async () => {
-    log(`V26.1-HL FRESH START: Closing ALL open trades, KEEPING records`);
+    log(`V26.2-HL FRESH START: Closing ALL open trades, KEEPING records`);
     try {
       const openIds = (await derivFetchOpenContractIds()) || [];
-      log(`V26.1-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
+      log(`V26.2-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
       for (const id of openIds) {
         const balBefore = await derivFetchBalance(); const sold = await derivWsSell(id); await sleep(4000);
         const balAfter = await derivFetchBalance();
         const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-        log(`V26.1-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
+        log(`V26.2-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
       }
-    } catch (e) { log(`V26.1-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+    } catch (e) { log(`V26.2-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
     const prevDaily = deriv.dailyPnl, prevTrades = deriv.tradesToday;
     resetTradeState(); hlCachedSetup = null;
     deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null;
     const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-    log(`V26.1-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} Session $${deriv.sessionPnl} | Gate range20<=0.85 insideEst>=30% | Session +$0.40/-$1.00`);
+    log(`V26.2-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} Session $${deriv.sessionPnl} | Score gate 5/6 range20<=1.00 insideEst>=26% | Session +$0.40/-$1.00`);
     try { await deps.saveDerivToDb(); } catch {}
     bootFreshDone = true;
   })();
@@ -556,7 +568,7 @@ export async function onDerivPrice(price) {
   const gate = hlChartGate(deriv.priceHistory, price);
   deriv.gate = gate;
   if (!deriv.gateStats) deriv.gateStats = { pass: 0, sitOut: 0, booked: 0, inside: 0, outside: 0 };
-  deriv.lastSignal = `V26.1 CAREFUL ${price} | ${gate.reason} | Session $${deriv.sessionPnl}`;
+  deriv.lastSignal = `V26.2 CAREFUL ${price} | ${gate.reason} | Session $${deriv.sessionPnl}`;
   if (!gate.ok) {
     deriv.gateStats.sitOut += 1;
     if (Date.now() - lastGateLogAt > 30000) { lastGateLogAt = Date.now(); log(`${gate.reason} | range20=${gate.range20} range10=${gate.range10} jump=${gate.lastJump} maxJump=${gate.maxJump10} trend10=${gate.trend10} insideEst=${gate.insideEst} | sitOut=${deriv.gateStats.sitOut} booked=${deriv.gateStats.booked}`); }
