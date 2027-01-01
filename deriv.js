@@ -1,9 +1,10 @@
 // ==========================================
-// deriv.js - V27-HL-V10-JUMP15 - Higher/Lower Overlapping Channel - 1HZ10V
+// deriv.js - V28-HL-V10-JUMP15-SCALE060 - Higher/Lower Overlapping Channel - 1HZ10V
 // LOCKED: 5t only, offset +-0.10 only
 // TRAIN15: Trade normally until 15 wins, save ONLY jump distances of past 30 ticks before each win
-// Example win record: +0.02,-0.01,+0.03,+0.01,-0.04... 29 jumps, NO price saved
+// Example win record: +0.08,+0.09,-0.08,-0.07... 29 jumps, NO price saved
 // After 15 wins: ONLY book if current 29 jumps >=80% similar, jump-by-jump same order, to any 1 of 15
+// FIX V28: jump similarity scale 0.05 -> 0.60 calibrated from real jumps avg 0.13-0.16 max 0.55
 // QUOTE FILTER: only buy inside >= $0.38 and outside <= $0.17, else sit out
 // HIGHER barrier -0.10 + LOWER barrier +0.10, $0.35/leg $0.70 total
 // Config: NO daily stop, NO session stop, NO 3-loss 15m pause, 20s wait KEPT
@@ -30,6 +31,7 @@ export const DERIV_DEFAULTS = {
   HL_TRAIN_WINS: 15,
   HL_TRAIN_TICKS: 30,
   HL_MATCH_MIN: 80,
+  HL_JUMP_SCALE: 0.60,
   MAX_CONSEC_LOSSES: 3,
   DAILY_LOSS: Number(process.env.DERIV_DAILY_LOSS || 2.00),
   DAILY_PROFIT: Number(process.env.DERIV_DAILY_PROFIT || 3.00),
@@ -127,7 +129,7 @@ function jumpSimilarity(currentJumps, savedJumps) {
   for (let i = 0; i < 29; i++) {
     const diff = Math.abs(currentJumps[i] - savedJumps[i]);
     if (diff === 0) exact++;
-    total += Math.max(0, 1 - Math.min(1, diff / 0.05));
+    total += Math.max(0, 1 - Math.min(1, diff / DERIV_DEFAULTS.HL_JUMP_SCALE));
   }
   return { score: Number((total / 29 * 100).toFixed(1)), exact };
 }
@@ -219,19 +221,19 @@ function freshStartOnDeploy() {
   if (bootFreshDone) return Promise.resolve();
   if (bootFreshPromise) return bootFreshPromise;
   bootFreshPromise = (async () => {
-    log(`V27-HL-JUMP15 FRESH START: Closing ALL open trades, KEEPING records + TRAIN15 jump patterns ${deriv.hlWinPatterns.length}/15`);
+    log(`V28-HL-JUMP15-SCALE060 FRESH START: Closing ALL open trades, KEEPING records + TRAIN15 jump patterns ${deriv.hlWinPatterns.length}/15`);
     try {
       const openIds = (await derivFetchOpenContractIds()) || [];
-      log(`V27-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
+      log(`V28-HL FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
       for (const id of openIds) {
         const balBefore = await derivFetchBalance();
         const sold = await derivWsSell(id);
         await sleep(4000);
         const balAfter = await derivFetchBalance();
         const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-        log(`V27-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
+        log(`V28-HL FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
       }
-    } catch (e) { log(`V27-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+    } catch (e) { log(`V28-HL FRESH START: Close-all failed (non-fatal): ${e.message}`); }
     const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
     resetTradeState();
     hlCachedSetup = null; tickWindow = []; currentTradePattern = null;
@@ -239,7 +241,7 @@ function freshStartOnDeploy() {
     deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
     const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
     deriv.hlTrain = { winsCollected: deriv.hlWinPatterns.length, target: 15, trained: deriv.hlWinPatterns.length >= 15, lastBestScore: null, lastMatchIndex: null };
-    log(`V27-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} TRAIN15 JUMPS ${deriv.hlWinPatterns.length}/15 ${deriv.hlTrain.trained ? 'TRAINED jump match 80% only' : 'TRAINING collect win jumps'} | Session ${deriv.sessionEndsAt} | LOCKED 5t +-0.10 $0.35/leg | ${getSymbol()} | NO stops`);
+    log(`V28-HL FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} TRAIN15 JUMPS ${deriv.hlWinPatterns.length}/15 ${deriv.hlTrain.trained ? 'TRAINED jump match 80% scale 0.60 only' : 'TRAINING collect win jumps'} | Session ${deriv.sessionEndsAt} | LOCKED 5t +-0.10 $0.35/leg | ${getSymbol()} | NO stops`);
     try { await deps.saveDerivToDb(); } catch {}
     bootFreshDone = true;
   })();
@@ -611,7 +613,7 @@ async function derivSettleTrade({ pnl, exitReason, exitPrice, dbTradeId, balance
     deriv.hlWinPatterns.push({ jumps: currentTradePattern.jumps, pnl, at: new Date().toISOString() });
     deriv.hlTrain.winsCollected = deriv.hlWinPatterns.length;
     deriv.hlTrain.trained = deriv.hlWinPatterns.length >= DERIV_DEFAULTS.HL_TRAIN_WINS;
-    log(`TRAIN15 WIN JUMPS SAVED: ${deriv.hlWinPatterns.length}/15 | jumps=${currentTradePattern.jumps.map((j) => (j >= 0 ? '+' : '') + j.toFixed(2)).join(',')}${deriv.hlTrain.trained ? ' | TRAINING COMPLETE - now jump match 80% only' : ''}`);
+    log(`TRAIN15 WIN JUMPS SAVED: ${deriv.hlWinPatterns.length}/15 | jumps=${currentTradePattern.jumps.map((j) => (j >= 0 ? '+' : '') + j.toFixed(2)).join(',')}${deriv.hlTrain.trained ? ' | TRAINING COMPLETE - now jump match 80% scale 0.60 only' : ''}`);
   } else if (!win && deriv.hlWinPatterns.length < DERIV_DEFAULTS.HL_TRAIN_WINS) {
     log(`TRAIN15 LOSS IGNORED: still ${deriv.hlWinPatterns.length}/15 win jump records`);
   }
