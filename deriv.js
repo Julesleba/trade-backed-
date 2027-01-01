@@ -1,8 +1,8 @@
 // ==========================================
-// deriv.js - V31-RANGE-GRID-SIM - EXPIRYRANGE/EXPIRYMISS single contract vs HL two-leg
-// WATCH ONLY: NO TRADES BOOKED. Grid sim offsets +-0.10/0.20/0.30/0.50 x durations 5t/10t
-// Quote scan every 5min: EXPIRYRANGE + EXPIRYMISS proposal only, payout + breakeven=stake/payout
-// RANGE win prob = grid win rate. MISS win prob = 1 - grid win rate. Edge = winProb - breakeven
+// deriv.js - V32-RANGE-2M-SIM - EXPIRYRANGE/EXPIRYMISS 2m single contract
+// WATCH ONLY: NO TRADES BOOKED. Sim entry every tick, resolve 120 ticks, offsets +-0.50/1.00/1.50/2.50
+// Quote scan every 5min: EXPIRYRANGE + EXPIRYMISS 2m proposal only, breakeven=stake/payout
+// RANGE win prob = sim win rate. MISS win prob = 1 - sim win rate. Edge = winProb - breakeven
 // UNTOUCHED: OTP WS, REAL PnL POC, Fresh Start KEEPS records, CLEAR 1234 resets grid stats
 // ==========================================
 import WebSocket from 'ws';
@@ -19,8 +19,8 @@ export const DERIV_DEFAULTS = {
   MULTIPLIER: Number(process.env.DERIV_MULTIPLIER || 750),
   EMA_PERIOD: 20,
   POST_TRADE_WAIT_MS: 20000,
-  HL_OFFSETS: [0.10, 0.20, 0.30, 0.50],
-  HL_DURATIONS: [5, 10],
+  HL_OFFSETS: [0.50, 1.00, 1.50, 2.50],
+  HL_DURATIONS: [120],
   RANGE_TYPES: ['EXPIRYRANGE', 'EXPIRYMISS'],
   HL_BOOK_INSIDE: 0.38,
   HL_MAX_OUTSIDE: 0.17,
@@ -111,7 +111,7 @@ export function setDerivState(next) {
   if (!Array.isArray(deriv.hlWinPatterns)) deriv.hlWinPatterns = [];
   deriv.hlWinPatterns = deriv.hlWinPatterns.filter((p) => p && Array.isArray(p.jumps) && p.jumps.length === 29).slice(0, DERIV_DEFAULTS.HL_TRAIN_WINS);
   deriv.hlTrain = { winsCollected: deriv.hlWinPatterns.length, target: DERIV_DEFAULTS.HL_TRAIN_WINS, trained: deriv.hlWinPatterns.length >= DERIV_DEFAULTS.HL_TRAIN_WINS, lastBestScore: null, lastMatchIndex: null };
-  if (!deriv.gridStats || !deriv.gridStats.cells || !deriv.gridStats.cells[gridKey(5, 0.10)]) deriv.gridStats = emptyGridStats();
+  if (!deriv.gridStats || !deriv.gridStats.cells || !deriv.gridStats.cells[gridKey(120, 0.50)]) deriv.gridStats = emptyGridStats();
   if (!deriv.gridStats.quotes) deriv.gridStats.quotes = {};
 }
 export function getDerivState() { return { ...deriv, risk: getDerivRisk() }; }
@@ -130,7 +130,7 @@ export function calcDerivEMA20(prices, prevEma) {
   const last = prices[prices.length - 1];
   return Number((last * k + ema * (1 - k)).toFixed(4));
 }
-// ---- V31 GRID SIM: fake entry every tick, resolve at 5t and 10t, all offsets, NO BOOKING ----
+// ---- V32 GRID SIM: fake entry every tick, resolve at 120 ticks, all offsets, NO BOOKING ----
 function gridResolve(dur, entry, exitPrice) {
   const move = Math.abs(exitPrice - entry);
   for (const off of DERIV_DEFAULTS.HL_OFFSETS) {
@@ -154,38 +154,36 @@ function simLog(force) {
   const now = Date.now();
   if (!force && now - lastSimLogAt < DERIV_DEFAULTS.SIM_LOG_MS) return;
   lastSimLogAt = now;
-  log(`GRID31 5t: ${gridLine(5)}`);
-  log(`GRID31 10t: ${gridLine(10)}`);
-  const c = deriv.gridStats.cells[gridKey(5, 0.10)];
-  deriv.lastSignal = `GRID31 SIM ONLY n=${c.n} NO TRADES`;
+  log(`GRID32 2m: ${gridLine(120)}`);
+  const c = deriv.gridStats.cells[gridKey(120, 0.50)];
+  deriv.lastSignal = `GRID32 SIM ONLY n=${c.n} NO TRADES`;
   if (deps && deps.saveDerivToDb) deps.saveDerivToDb().catch(() => {});
 }
 function simOnTick(price) {
   const stillPending = [];
   for (const p of simPending) {
     p.age += 1;
-    if (p.age === 5) gridResolve(5, p.entry, price);
-    if (p.age === 10) gridResolve(10, p.entry, price);
-    if (p.age < 10) stillPending.push(p);
+    if (p.age === 120) gridResolve(120, p.entry, price);
+    if (p.age < 120) stillPending.push(p);
   }
   simPending = stillPending;
   if (tickWindow.length >= DERIV_DEFAULTS.HL_TRAIN_TICKS) simPending.push({ entry: price, age: 0 });
   simLog(false);
   if (!quoteScanning && Date.now() - lastQuoteScanAt > DERIV_DEFAULTS.QUOTE_SCAN_MS) {
     lastQuoteScanAt = Date.now();
-    quoteScanAll().catch((e) => log(`GRID31 QUOTE SCAN FAIL: ${e.message}`));
+    quoteScanAll().catch((e) => log(`GRID32 QUOTE SCAN FAIL: ${e.message}`));
   }
 }
-async function rangeProposal(contractType, offset, durVal) {
+async function rangeProposal(contractType, offset) {
   const res = await derivTradeWsSend({
     proposal: 1, amount: DERIV_DEFAULTS.STAKE, basis: 'stake',
     contract_type: contractType, currency: deriv.currency || 'USD',
-    underlying_symbol: getSymbol(), duration: durVal, duration_unit: 't',
+    underlying_symbol: getSymbol(), duration: 2, duration_unit: 'm',
     barrier: `+${offset.toFixed(2)}`, barrier2: `-${offset.toFixed(2)}`,
   });
-  if (res.error) throw new Error(`${contractType} ${durVal}t +-${offset.toFixed(2)}: ${res.error.code} - ${res.error.message}`);
+  if (res.error) throw new Error(`${contractType} 2m +-${offset.toFixed(2)}: ${res.error.code} - ${res.error.message}`);
   const p = res.proposal || {};
-  if (!p.id) throw new Error(`${contractType} ${durVal}t +-${offset.toFixed(2)}: no proposal id`);
+  if (!p.id) throw new Error(`${contractType} 2m +-${offset.toFixed(2)}: no proposal id`);
   const payout = Number(p.payout);
   const askPrice = Number(p.ask_price ?? DERIV_DEFAULTS.STAKE);
   return { id: p.id, payout, askPrice, breakeven: payout > 0 ? askPrice / payout : 1, spot: Number(p.spot) };
@@ -197,24 +195,22 @@ async function quoteScanAll() {
     await hlDiscover();
     await connectDerivTradeWs();
     for (const type of DERIV_DEFAULTS.RANGE_TYPES) {
-      for (const durVal of DERIV_DEFAULTS.HL_DURATIONS) {
-        for (const off of DERIV_DEFAULTS.HL_OFFSETS) {
-          try {
-            const r = await rangeProposal(type, off, durVal);
-            deriv.gridStats.quotes[quoteKey(type, durVal, off)] = {
-              payout: r.payout, askPrice: r.askPrice,
-              breakeven: Number(r.breakeven.toFixed(4)), at: new Date().toISOString(),
-            };
-            const c = deriv.gridStats.cells[gridKey(durVal, off)];
-            const wr = c.n ? c.w / c.n : null;
-            const winProb = wr === null ? null : (type === 'EXPIRYRANGE' ? wr : 1 - wr);
-            const edge = winProb === null ? '?' : (winProb * 100 - r.breakeven * 100).toFixed(1);
-            log(`GRID31 QUOTE ${type} ${durVal}t +-${off.toFixed(2)}: pay=$${r.payout} ask=$${r.askPrice} BE=${(r.breakeven * 100).toFixed(1)}% simWin=${winProb === null ? '?' : (winProb * 100).toFixed(1) + '%'} edge=${edge}pts n=${c.n}`);
-          } catch (e) {
-            log(`GRID31 QUOTE ${type} ${durVal}t +-${off.toFixed(2)} FAIL: ${e.message}`);
-          }
-          await sleep(300);
+      for (const off of DERIV_DEFAULTS.HL_OFFSETS) {
+        try {
+          const r = await rangeProposal(type, off);
+          deriv.gridStats.quotes[quoteKey(type, 120, off)] = {
+            payout: r.payout, askPrice: r.askPrice,
+            breakeven: Number(r.breakeven.toFixed(4)), at: new Date().toISOString(),
+          };
+          const c = deriv.gridStats.cells[gridKey(120, off)];
+          const wr = c.n ? c.w / c.n : null;
+          const winProb = wr === null ? null : (type === 'EXPIRYRANGE' ? wr : 1 - wr);
+          const edge = winProb === null ? '?' : (winProb * 100 - r.breakeven * 100).toFixed(1);
+          log(`GRID32 QUOTE ${type} 2m +-${off.toFixed(2)}: pay=$${r.payout} ask=$${r.askPrice} BE=${(r.breakeven * 100).toFixed(1)}% simWin=${winProb === null ? '?' : (winProb * 100).toFixed(1) + '%'} edge=${edge}pts n=${c.n}`);
+        } catch (e) {
+          log(`GRID32 QUOTE ${type} 2m +-${off.toFixed(2)} FAIL: ${e.message}`);
         }
+        await sleep(300);
       }
     }
     simLog(true);
@@ -237,7 +233,7 @@ function resetSessionIfNeeded() {
   if (deriv.sessionId !== info.sessionId) {
     const old = deriv.sessionId;
     deriv.sessionId = info.sessionId; deriv.sessionPnl = 0; deriv.sessionTrades = 0; deriv.sessionWins = 0; deriv.sessionLosses = 0; deriv.sessionStoppedReason = null; deriv.sessionEndsAt = info.sessionLabel;
-    if (old) log(`New session ${info.sessionLabel} Lagos. GRID31 SIM ONLY no trades`);
+    if (old) log(`New session ${info.sessionLabel} Lagos. GRID32 SIM ONLY no trades`);
   }
 }
 function resetTradeState() {
@@ -257,7 +253,7 @@ export async function resetDerivDaily(newDateStr) {
   tickWindow = []; simPending = [];
   if (!deriv.inTrade) resetTradeState();
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel;
-  log(`New day (${newDateStr}). GRID31 SIM ONLY no trades | grid n=${deriv.gridStats.cells[gridKey(5, 0.10)].n} KEPT`);
+  log(`New day (${newDateStr}). GRID32 SIM ONLY no trades | grid n=${deriv.gridStats.cells[gridKey(120, 0.50)].n} KEPT`);
   await deps.saveDerivToDb();
 }
 export async function clearDerivDailyLimit(code) {
@@ -270,7 +266,7 @@ export async function clearDerivDailyLimit(code) {
   deriv.gridStats = emptyGridStats(); simPending = []; lastSimLogAt = 0; lastQuoteScanAt = 0;
   if (!deriv.inTrade) resetTradeState();
   const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel;
-  log(`ADMIN CLEAR DAILY LIMIT OK: Prev Daily $${prevDaily} Trades ${prevTrades} Session $${prevSession} -> RESET | Journal KEPT | GRID31 stats RESET n=0 | NO TRADES`);
+  log(`ADMIN CLEAR DAILY LIMIT OK: Prev Daily $${prevDaily} Trades ${prevTrades} Session $${prevSession} -> RESET | Journal KEPT | GRID32 stats RESET n=0 | NO TRADES`);
   try { await deps.saveDerivToDb(); } catch {}
   return { ok: true, prevDaily, prevTrades, prevSession, dailyPnl: 0, message: 'Daily limit cleared - grid stats reset' };
 }
@@ -278,26 +274,26 @@ function freshStartOnDeploy() {
   if (bootFreshDone) return Promise.resolve();
   if (bootFreshPromise) return bootFreshPromise;
   bootFreshPromise = (async () => {
-    log(`V31-RANGE-SIM FRESH START: Closing ALL open trades, KEEPING records, NO NEW TRADES WILL BOOK`);
+    log(`V32-RANGE-2M FRESH START: Closing ALL open trades, KEEPING records, NO NEW TRADES WILL BOOK`);
     try {
       const openIds = (await derivFetchOpenContractIds()) || [];
-      log(`V31 FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
+      log(`V32 FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
       for (const id of openIds) {
         const balBefore = await derivFetchBalance();
         const sold = await derivWsSell(id);
         await sleep(4000);
         const balAfter = await derivFetchBalance();
         const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-        log(`V31 FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
+        log(`V32 FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
       }
-    } catch (e) { log(`V31 FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+    } catch (e) { log(`V32 FRESH START: Close-all failed (non-fatal): ${e.message}`); }
     const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
     resetTradeState();
     tickWindow = []; simPending = []; lastSimLogAt = 0; lastQuoteScanAt = 0;
     deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
     deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
     const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-    log(`V31-RANGE-SIM FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | GRID n=${deriv.gridStats.cells[gridKey(5, 0.10)].n} | Session ${deriv.sessionEndsAt} | ${getSymbol()} | NO BOOKING quote scan in ~30 ticks`);
+    log(`V32-RANGE-2M FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | GRID n=${deriv.gridStats.cells[gridKey(120, 0.50)].n} | Session ${deriv.sessionEndsAt} | ${getSymbol()} | NO BOOKING quote scan in ~30 ticks`);
     try { await deps.saveDerivToDb(); } catch {}
     bootFreshDone = true;
   })();
@@ -310,7 +306,7 @@ export function connectDerivPublic() {
   try { derivPublicWs = new WebSocket(DERIV_PUBLIC_WS_URL); } catch (e) { log('Public WS create fail: ' + e.message); schedulePublicReconnect(); return; }
   derivPublicWs.on('open', () => {
     resolvedSymbol = '1HZ10V';
-    log(`Public WS open - subscribing Volatility 10 (1s) 1HZ10V GRID31`);
+    log(`Public WS open - subscribing Volatility 10 (1s) 1HZ10V GRID32`);
     try { derivPublicWs.send(JSON.stringify({ ticks: getSymbol(), subscribe: 1, req_id: 1 })); } catch (e) { log('Subscribe fail: ' + e.message); }
     if (derivPublicWs._keepalive) clearInterval(derivPublicWs._keepalive);
     derivPublicWs._keepalive = setInterval(() => { try { if (derivPublicWs && derivPublicWs.readyState === WebSocket.OPEN) { derivPublicWs.send(JSON.stringify({ ping: 1, req_id: 999 })); try { derivPublicWs.ping(); } catch {} } } catch {} }, 25000);
@@ -500,8 +496,8 @@ async function hlDiscover() {
           log(`DISCOVER ${sym} ${c.contract_type}: expiry=${c.expiry_type} minDur=${c.min_contract_duration} maxDur=${c.max_contract_duration} barrierCat=${c.barrier_category || '?'}`);
         }
         if (sym === getSymbol() && range.length) {
-          hlConfig = { symbol: sym, highType: 'HIGHER', lowType: 'LOWER', expiry: range[0].expiry_type };
-          log(`DISCOVER CONFIG: ${sym} EXPIRYRANGE found expiry=${hlConfig.expiry}`);
+          hlConfig = { symbol: sym, highType: 'HIGHER', lowType: 'LOWER', expiry: 'intraday' };
+          log(`DISCOVER CONFIG: ${sym} EXPIRYRANGE intraday minDur=2m`);
           return hlConfig;
         }
       } catch (e) {
@@ -574,7 +570,7 @@ async function checkHLExit(currentPrice) {
   await derivSettleTrade({ pnl, exitReason: pnl > 0 ? 'HL_INSIDE_BOTH_WIN' : 'HL_OUTSIDE_ONE_WIN', exitPrice, dbTradeId: deriv._dbTradeId, balanceBefore, balanceAfter });
 }
 export async function derivPlaceTrade(a, b, c) {
-  log(`GRID31 SIM ONLY: derivPlaceTrade blocked, no booking`);
+  log(`GRID32 SIM ONLY: derivPlaceTrade blocked, no booking`);
   return false;
 }
 export async function onDerivPrice(price) {
