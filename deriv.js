@@ -1,9 +1,11 @@
 // ==========================================
-// deriv.js - V34-MISS25-GATE - EXPIRYMISS +-2.50 2m BOOKING + GRID32 SIM + ROLLING GATE
+// deriv.js - V35-MISS25-GATE-RECORDS - EXPIRYMISS +-2.50 2m BOOKING + GRID32 SIM + ROLLING GATE
 // BOOKING: EXPIRYMISS 1HZ10V 2m barriers +-2.50 stake $0.35 sequential, one at a time
 // Guardrails: book only if payout >= $1.60 | stop session PnL <= -$7.00 | stop after 100 trades
 // GATE V34: book only if rolling 60min GRID sim Ends Outside +-2.50 win >= 23% (min n=1200)
 // SIM: GRID32 entry every tick, resolve 120 ticks, offsets +-0.50/1.00/1.50/2.50, quote scan 5min
+// V35: V23 dashboard records insertDerivTrade/updateDerivTradeResult + missStats seq/peak/streaks
+// Trading logic UNCHANGED from V34
 // UNTOUCHED: OTP WS, Fresh Start KEEPS records + grid n, CLEAR 1234 resets grid stats
 // ==========================================
 import WebSocket from 'ws';
@@ -42,13 +44,11 @@ export const DERIV_DEFAULTS = {
   LOCK_STEP: Number(process.env.DERIV_LOCK_STEP || 0.01),
   LOCK_BUFFER: Number(process.env.DERIV_LOCK_BUFFER || 0.005),
   COOLDOWN_MINUTES: 15,
-  // V33 MISS25 booking config
   MISS_OFFSET: 2.50,
   MISS_MIN_PAYOUT: 1.60,
   MISS_MAX_TRADES: 100,
   MISS_STOP_PNL: -7.00,
   MISS_COOLDOWN_MS: 3000,
-  // V34 rolling gate config
   GATE_WINDOW_MS: 60 * 60 * 1000,
   GATE_MIN_WIN: 0.23,
   GATE_MIN_N: 1200,
@@ -86,7 +86,24 @@ function emptyGridStats() {
   }
   return g;
 }
-function emptyMissStats() { return { trades: 0, wins: 0, losses: 0, pnl: 0, stopped: null, startedAt: new Date().toISOString() }; }
+function emptyMissStats() { return { trades: 0, wins: 0, losses: 0, pnl: 0, stopped: null, startedAt: new Date().toISOString(), seq: '', peakPnl: 0, peakAtTrade: 0, curWinStreak: 0, curLossStreak: 0, maxWinStreak: 0, maxLossStreak: 0 }; }
+const MISS_SEED_SEQ = 'WLLLL' + 'LWLLLW' + 'WLWLLW' + 'LLLLLL' + 'LWLLLW' + 'LLLWLL' + 'LLLLLL';
+function normalizeMissStats() {
+  if (!deriv.missStats || typeof deriv.missStats.trades !== 'number') deriv.missStats = emptyMissStats();
+  const s = deriv.missStats;
+  if (typeof s.seq !== 'string') s.seq = '';
+  if (!s.seq && s.trades === 41 && s.wins === 9 && s.losses === 32) {
+    s.seq = MISS_SEED_SEQ; s.peakPnl = 4.07; s.peakAtTrade = 17;
+    s.curWinStreak = 0; s.curLossStreak = 8; s.maxWinStreak = 2; s.maxLossStreak = 8;
+    log(`MISS25 RECORDS SEEDED: seq=${s.seq} peak=$${s.peakPnl} @#${s.peakAtTrade}`);
+  }
+  if (typeof s.peakPnl !== 'number') s.peakPnl = Math.max(0, s.pnl || 0);
+  if (typeof s.peakAtTrade !== 'number') s.peakAtTrade = 0;
+  if (typeof s.curWinStreak !== 'number') s.curWinStreak = 0;
+  if (typeof s.curLossStreak !== 'number') s.curLossStreak = 0;
+  if (typeof s.maxWinStreak !== 'number') s.maxWinStreak = s.curWinStreak;
+  if (typeof s.maxLossStreak !== 'number') s.maxLossStreak = s.curLossStreak;
+}
 
 export let deriv = {
   isRunning: true, enabled: !!DERIV_TOKEN, connected: false, loginid: null, balance: 0, currency: 'USD',
@@ -119,7 +136,6 @@ let lastQuoteScanAt = 0;
 let quoteScanning = false;
 let missBooking = false;
 let missNextBookAt = 0;
-// V34 rolling gate state: resolved GRID outcomes for +-2.50, { t, outside }
 let rollingOutcomes = [];
 let lastGateLogAt = 0;
 function pruneRolling(now) {
@@ -147,7 +163,7 @@ export function setDerivState(next) {
   deriv.hlTrain = { winsCollected: deriv.hlWinPatterns.length, target: DERIV_DEFAULTS.HL_TRAIN_WINS, trained: deriv.hlWinPatterns.length >= DERIV_DEFAULTS.HL_TRAIN_WINS, lastBestScore: null, lastMatchIndex: null };
   if (!deriv.gridStats || !deriv.gridStats.cells || !deriv.gridStats.cells[gridKey(120, 0.50)]) deriv.gridStats = emptyGridStats();
   if (!deriv.gridStats.quotes) deriv.gridStats.quotes = {};
-  if (!deriv.missStats || typeof deriv.missStats.trades !== 'number') deriv.missStats = emptyMissStats();
+  normalizeMissStats();
   deriv.miss = null; deriv.inTrade = false; deriv.currentContractId = null;
 }
 export function getDerivState() { return { ...deriv, risk: getDerivRisk() }; }
@@ -174,7 +190,6 @@ function gridResolve(dur, entry, exitPrice) {
     cell.n += 1;
     if (move <= off) cell.w += 1;
   }
-  // V34: record rolling outcome for MISS offset only
   rollingOutcomes.push({ t: Date.now(), outside: move > DERIV_DEFAULTS.MISS_OFFSET });
   pruneRolling(Date.now());
 }
@@ -192,7 +207,7 @@ function gridLine(dur) {
 function missLine() {
   const s = deriv.missStats;
   const wr = s.trades ? (s.wins / s.trades * 100).toFixed(1) : '0.0';
-  return `MISS25 LIVE trades=${s.trades}/${DERIV_DEFAULTS.MISS_MAX_TRADES} W=${s.wins} L=${s.losses} win=${wr}% BE=20.8% sim=24.1% PnL=$${s.pnl.toFixed(2)}${s.stopped ? ' STOPPED:' + s.stopped : ''}${deriv.inTrade ? ' IN_TRADE id=' + deriv.currentContractId : ''}`;
+  return `MISS25 LIVE trades=${s.trades}/${DERIV_DEFAULTS.MISS_MAX_TRADES} W=${s.wins} L=${s.losses} win=${wr}% BE=20.8% sim=24.1% PnL=$${s.pnl.toFixed(2)} peak=$${(s.peakPnl || 0).toFixed(2)}@${s.peakAtTrade || 0} streak=${s.curWinStreak ? 'W' + s.curWinStreak : 'L' + (s.curLossStreak || 0)} maxW=${s.maxWinStreak || 0} maxL=${s.maxLossStreak || 0} seq=${s.seq || ''}${s.stopped ? ' STOPPED:' + s.stopped : ''}${deriv.inTrade ? ' IN_TRADE id=' + deriv.currentContractId : ''}`;
 }
 function simLog(force) {
   const now = Date.now();
@@ -263,7 +278,7 @@ async function quoteScanAll() {
     quoteScanning = false;
   }
 }
-// ---- V33 MISS25 BOOKING ----
+// ---- MISS25 BOOKING ----
 async function maybeBookMiss(price) {
   if (missBooking || deriv.inTrade || quoteScanning) return;
   if (Date.now() < missNextBookAt) return;
@@ -271,7 +286,6 @@ async function maybeBookMiss(price) {
   if (s.stopped) return;
   if (s.trades >= DERIV_DEFAULTS.MISS_MAX_TRADES) { s.stopped = `MAX_TRADES_${DERIV_DEFAULTS.MISS_MAX_TRADES}`; log(`MISS25 STOP: ${s.stopped} | ${missLine()}`); simLog(true); return; }
   if (s.pnl <= DERIV_DEFAULTS.MISS_STOP_PNL) { s.stopped = `STOP_PNL_$${DERIV_DEFAULTS.MISS_STOP_PNL}`; log(`MISS25 STOP: ${s.stopped} | ${missLine()}`); simLog(true); return; }
-  // V34 GATE: skip booking in dead regime, sim keeps running
   const gate = gateState();
   if (!gate.open) {
     if (Date.now() - lastGateLogAt >= 60000) {
@@ -305,8 +319,20 @@ async function maybeBookMiss(price) {
     deriv.tradeStartedAt = Date.now();
     deriv.tradeMode = 'MISS25';
     deriv.miss = { contractId, payout: Number(buy.payout ?? prop.payout), buyPrice: Number(buy.buy_price ?? prop.askPrice), entrySpot: deriv.entryPrice, exitSpot: null, profit: null, sold: false };
+    deriv.miss.gateWin = gate.win; deriv.miss.gateN = gate.n; deriv.miss.balanceBefore = deriv.balance; deriv.miss.dbTradeId = null;
+    deriv.tradeReason = 'MISS25'; deriv.lastEntryKind = 'MISS25_GATE';
+    deriv.tradeRisk = { stake: DERIV_DEFAULTS.STAKE, offset: DERIV_DEFAULTS.MISS_OFFSET, payout: deriv.miss.payout, gateWin: gate.win, gateN: gate.n };
+    deriv.tradesToday += 1;
+    try {
+      deriv._dbTradeId = await deps.insertDerivTrade({
+        tradeNumber: deriv.tradesToday, date: deriv.currentDate || deps.getLagosTimeInfo().dateStr,
+        symbol: getSymbol(), type: 'EXPIRYMISS_2.50', stake: DERIV_DEFAULTS.STAKE,
+        entryPrice: deriv.entryPrice, exitPrice: deriv.entryPrice, pnl: 0, outcome: 'PLACED',
+        contractId: String(contractId), closedAt: new Date().toISOString(),
+      });
+      deriv.miss.dbTradeId = deriv._dbTradeId;
+    } catch (e) { log(`MISS25 RECORD INSERT FAIL (trade continues): ${e.message}`); deriv._dbTradeId = null; }
     log(`MISS25 BOOKED #${s.trades + 1} id=${contractId} EXPIRYMISS 2m +-${DERIV_DEFAULTS.MISS_OFFSET.toFixed(2)} stake=$${deriv.miss.buyPrice} pay=$${deriv.miss.payout} spot=${deriv.entryPrice} barriers=${(deriv.entryPrice + 2.50).toFixed(3)}/${(deriv.entryPrice - 2.50).toFixed(3)} | ${gateLine()}`);
-    // subscribe POC for settlement
     derivTradeWsSend({ proposal_open_contract: 1, contract_id: contractId, subscribe: 1 }).catch((e) => log(`MISS25 POC subscribe fail: ${e.message}`));
     if (deps && deps.saveDerivToDb) deps.saveDerivToDb().catch(() => {});
   } catch (e) {
@@ -333,15 +359,29 @@ async function settleMiss(poc) {
     const pnl = Number.isFinite(profit) ? Number(profit.toFixed(4)) : (Number(poc.sell_price || 0) - deriv.miss.buyPrice);
     const win = pnl > 0;
     const s = deriv.missStats;
+    normalizeMissStats();
     s.trades += 1; s.pnl = Number((s.pnl + pnl).toFixed(4));
     if (win) s.wins += 1; else s.losses += 1;
+    s.seq = (s.seq || '') + (win ? 'W' : 'L');
+    if (win) { s.curWinStreak += 1; s.curLossStreak = 0; } else { s.curLossStreak += 1; s.curWinStreak = 0; }
+    s.maxWinStreak = Math.max(s.maxWinStreak || 0, s.curWinStreak);
+    s.maxLossStreak = Math.max(s.maxLossStreak || 0, s.curLossStreak);
+    if (s.pnl > (s.peakPnl || 0)) { s.peakPnl = s.pnl; s.peakAtTrade = s.trades; }
     deriv.dailyPnl = Number((deriv.dailyPnl + pnl).toFixed(4));
     deriv.sessionPnl = Number((deriv.sessionPnl + pnl).toFixed(4));
-    deriv.sessionTrades += 1; deriv.tradesToday += 1;
+    deriv.sessionTrades += 1;
     if (win) { deriv.winsToday += 1; deriv.sessionWins += 1; deriv.consecutiveLosses = 0; }
     else { deriv.lossesToday += 1; deriv.sessionLosses += 1; deriv.consecutiveLosses += 1; }
     const move = (deriv.miss.exitSpot && deriv.miss.entrySpot) ? Math.abs(deriv.miss.exitSpot - deriv.miss.entrySpot).toFixed(3) : '?';
-    deriv.lastResult = { type: 'EXPIRYMISS_2.50', pnl, outcome: win ? 'WIN' : 'LOSS', entry: deriv.miss.entrySpot, exit: deriv.miss.exitSpot, contractId: String(deriv.miss.contractId), exitReason: win ? 'MISS_OUTSIDE' : 'MISS_INSIDE', at: new Date().toISOString() };
+    const exitReason = win ? 'MISS_OUTSIDE' : 'MISS_INSIDE';
+    const balanceBefore = deriv.miss.balanceBefore ?? deriv.balance;
+    let balanceAfter = null;
+    try { balanceAfter = await derivFetchBalance(); } catch {}
+    const movement = { peakPnl: s.peakPnl, peakAtTrade: s.peakAtTrade, fallFromPeak: Number(((s.peakPnl || 0) - s.pnl).toFixed(4)), lowestPnl: Math.min(0, pnl), steps: [], ticks: 120, timeSec: deriv.tradeStartedAt ? Math.round((Date.now() - deriv.tradeStartedAt) / 1000) : 120, high: null, low: null,
+      miss: { offset: DERIV_DEFAULTS.MISS_OFFSET, payout: deriv.miss.payout, buyPrice: deriv.miss.buyPrice, entrySpot: deriv.miss.entrySpot, exitSpot: deriv.miss.exitSpot, move: move === '?' ? null : Number(move), gateWin: deriv.miss.gateWin ?? null, gateN: deriv.miss.gateN ?? null, seq: s.seq, tradeNumber: s.trades } };
+    deriv.lastResult = { type: 'EXPIRYMISS_2.50', pnl, outcome: win ? 'WIN' : 'LOSS', entry: deriv.miss.entrySpot, exit: deriv.miss.exitSpot, contractId: String(deriv.miss.contractId), balanceBefore, balanceAfter, exitReason, movement, entryKind: deriv.lastEntryKind || 'MISS25_GATE', at: new Date().toISOString() };
+    try { await deps.updateDerivTradeResult(deriv.miss.dbTradeId ?? deriv._dbTradeId, pnl, win ? 'WIN' : 'LOSS', deriv.miss.exitSpot, exitReason, movement); }
+    catch (e) { log(`MISS25 RECORD UPDATE FAIL: ${e.message}`); }
     log(`MISS25 ${win ? 'WIN' : 'LOSS'} #${s.trades} id=${deriv.miss.contractId} PnL=$${pnl.toFixed(2)} entry=${deriv.miss.entrySpot} exit=${deriv.miss.exitSpot} move=${move} | ${missLine()}`);
     if (s.trades >= DERIV_DEFAULTS.MISS_MAX_TRADES) { s.stopped = `MAX_TRADES_${DERIV_DEFAULTS.MISS_MAX_TRADES}`; log(`MISS25 STOP: ${s.stopped} | FINAL ${missLine()}`); }
     if (s.pnl <= DERIV_DEFAULTS.MISS_STOP_PNL) { s.stopped = `STOP_PNL_$${DERIV_DEFAULTS.MISS_STOP_PNL}`; log(`MISS25 STOP: ${s.stopped} | FINAL ${missLine()}`); }
@@ -406,26 +446,27 @@ function freshStartOnDeploy() {
   if (bootFreshDone) return Promise.resolve();
   if (bootFreshPromise) return bootFreshPromise;
   bootFreshPromise = (async () => {
-    log(`V34-MISS25-GATE FRESH START: Closing ALL open trades, KEEPING records + grid n + miss stats, THEN BOOKING EXPIRYMISS +-2.50 IF GATE OPEN`);
+    log(`V35-MISS25-GATE-RECORDS FRESH START: Closing ALL open trades, KEEPING records + grid n + miss stats, THEN BOOKING EXPIRYMISS +-2.50 IF GATE OPEN`);
     try {
       const openIds = (await derivFetchOpenContractIds()) || [];
-      log(`V34 FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
+      log(`V35 FRESH START: Found ${openIds.length} open contract(s): ${openIds.join(', ') || 'none'}`);
       for (const id of openIds) {
         const balBefore = await derivFetchBalance();
         const sold = await derivWsSell(id);
         await sleep(4000);
         const balAfter = await derivFetchBalance();
         const pnl = (balBefore !== null && balAfter !== null) ? Number((balAfter - balBefore).toFixed(4)) : null;
-        log(`V34 FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
+        log(`V35 FRESH START: Closed orphan ${id} | Sell ${sold ? 'OK' : 'FAIL/ALREADY CLOSED'} | PnL ${pnl !== null ? '$' + pnl : 'UNKNOWN'} (not counted)`);
       }
-    } catch (e) { log(`V34 FRESH START: Close-all failed (non-fatal): ${e.message}`); }
+    } catch (e) { log(`V35 FRESH START: Close-all failed (non-fatal): ${e.message}`); }
     const prevDaily = deriv.dailyPnl; const prevTrades = deriv.tradesToday;
     resetTradeState();
     tickWindow = []; simPending = []; rollingOutcomes = []; lastGateLogAt = 0; lastSimLogAt = 0; lastQuoteScanAt = Date.now(); missNextBookAt = Date.now() + 5000;
     deriv.consecutiveLosses = 0; deriv.cooldownUntil = null; deriv.cooldownReason = null; deriv.dailyStoppedReason = null; deriv.sessionStoppedReason = null;
     deriv.priceHistory = []; deriv.ema20 = null; deriv.ema20Value = null; deriv.referencePrice = null;
     const info = getSessionInfo(); deriv.sessionId = info.sessionId; deriv.sessionEndsAt = info.sessionLabel; deriv.currentDate = info.dateStr;
-    log(`V34-MISS25-GATE FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | GRID n=${deriv.gridStats.cells[gridKey(120, 0.50)].n} | Session ${deriv.sessionEndsAt} | ${getSymbol()} | ${missLine()} | gate warming up, need n>=${DERIV_DEFAULTS.GATE_MIN_N} rolling outcomes before first book`);
+    normalizeMissStats();
+    log(`V35-MISS25-GATE-RECORDS FRESH START DONE: KEPT Daily PnL $${prevDaily} Trades ${prevTrades} | GRID n=${deriv.gridStats.cells[gridKey(120, 0.50)].n} | Session ${deriv.sessionEndsAt} | ${getSymbol()} | ${missLine()} | gate warming up, need n>=${DERIV_DEFAULTS.GATE_MIN_N} rolling outcomes before first book`);
     try { await deps.saveDerivToDb(); } catch {}
     bootFreshDone = true;
   })();
@@ -557,7 +598,6 @@ async function connectDerivTradeWsViaUrl(wsUrl, appIdLabel) {
       log(`Trade WS closed code:${code}`); derivTradeWs = null; derivTradeWsAuthorized = false;
       for (const [, p] of derivTradePending) { clearTimeout(p.timer); p.reject(new Error('Trade WS closed')); }
       derivTradePending.clear();
-      // if trade was open, poll POC on reconnect via tick loop
       if (deriv.inTrade && deriv.currentContractId) missNextBookAt = Date.now() + 5000;
     });
     ws.on('error', (err) => { log(`Trade WS error: ${err.message}`); });
@@ -661,7 +701,6 @@ export async function onDerivPrice(price) {
   resetSessionIfNeeded();
   simOnTick(price);
   if (deriv.inTrade) {
-    // watchdog: if POC subscription died (WS close), poll after expiry + 15s
     if (deriv.tradeStartedAt && Date.now() - deriv.tradeStartedAt > 135000 && Date.now() >= missNextBookAt) {
       missNextBookAt = Date.now() + 15000;
       log(`MISS25 WATCHDOG: polling POC id=${deriv.currentContractId} age=${Math.round((Date.now() - deriv.tradeStartedAt) / 1000)}s`);
